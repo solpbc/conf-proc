@@ -161,14 +161,14 @@ class WireParserImportHygieneTest(unittest.TestCase):
 
     FORBIDDEN = {
         "aifc", "audioop", "audioread", "av", "ffmpeg", "librosa",
-        "miniaudio", "pydub", "scipy", "sndhdr", "soundfile", "torchaudio",
-        "wave",
+        "miniaudio", "onnx", "onnxruntime", "pydub", "scipy",
+        "sherpa_onnx", "sndhdr", "soundfile", "torchaudio", "wave",
     }
 
     def test_wire_parsers_import_no_decoder_library(self) -> None:
         import ast
 
-        for filename in ("asr_shim.py", "strict_wav.py"):
+        for filename in ("asr_shim.py", "strict_wav.py", "speech_v2_wire.py"):
             tree = ast.parse((ROOT / filename).read_text(), filename=filename)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

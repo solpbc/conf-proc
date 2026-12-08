@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "fixture_kind": "hosted_confidential_speech_v2_wire_contract",
+  "route": {
+    "method": "POST",
+    "path": "/v2/audio/transcriptions",
+    "max_request_body_bytes": 2097152,
+    "max_meta_part_bytes": 2048,
+    "max_response_body_bytes": 4194304,
+    "max_fragments_per_window": 4096,
+    "max_window_ms": 15000
+  },
+  "pinned_profile": {
+    "profile_id": "indic-600m-ext2-r1-te",
+    "adapter": "sherpa-nemo-ctc-v1",
+    "helper_protocol": "speech-worker-v1",
+    "protocol_version": 2,
+    "sample_rate": 16000,
+    "max_window_samples": 240000,
+    "overlap_samples": 24000,
+    "precision": "token_onset",
+    "expected_vocab_size": 5633,
+    "expected_subsampling_factor": 8
+  },
+  "golden_exchanges": {
+    "telugu_decode_success": {
+      "pcm16le_generator": "struct.pack('<h', ((i * 97) % 2000) - 1000) for i in range(16000)",
+      "request_meta": {
+        "protocol_version": 2,
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "profile_id": "indic-600m-ext2-r1-te",
+        "sample_rate": 16000,
+        "samples_len": 16000,
+        "expected_precision": "token_onset",
+        "audio_sha256": "8f3d0f04b99e518c7923f4ffea9f10d1276c162ee70727ebb8a0a6a0bdb653e2"
+      },
+      "response": {
+        "status": 200,
+        "internal_shim_header_stripped_by_gateway": {
+          "X-Sol-Audio-Milliseconds": "1000"
+        },
+        "json": {
+          "protocol_version": 2,
+          "request_id": "0123456789abcdef0123456789abcdef",
+          "profile_id": "indic-600m-ext2-r1-te",
+          "sample_rate": 16000,
+          "samples_len": 16000,
+          "audio_sha256": "8f3d0f04b99e518c7923f4ffea9f10d1276c162ee70727ebb8a0a6a0bdb653e2",
+          "precision": "token_onset",
+          "text": "ఈ దృశ్యాలు",
+          "fragments": [
+            {
+              "join": " ఈ",
+              "start_sample": 0,
+              "end_sample": 0,
+              "confidence": null
+            },
+            {
+              "join": " ద",
+              "start_sample": 2560,
+              "end_sample": 2560,
+              "confidence": null
+            },
+            {
+              "join": "ృ",
+              "start_sample": 3840,
+              "end_sample": 3840,
+              "confidence": null
+            },
+            {
+              "join": "శ",
+              "start_sample": 6400,
+              "end_sample": 6400,
+              "confidence": null
+            },
+            {
+              "join": "్యా",
+              "start_sample": 8960,
+              "end_sample": 8960,
+              "confidence": null
+            },
+            {
+              "join": "లు",
+              "start_sample": 10240,
+              "end_sample": 10240,
+              "confidence": null
+            }
+          ]
+        }
+      }
+    },
+    "silence_window_success": {
+      "pcm16le_generator": "bytes(32000)",
+      "request_meta": {
+        "protocol_version": 2,
+        "request_id": "fedcba9876543210fedcba9876543210",
+        "profile_id": "indic-600m-ext2-r1-te",
+        "sample_rate": 16000,
+        "samples_len": 16000,
+        "expected_precision": "token_onset",
+        "audio_sha256": "0c92bddb4e96f3ea9ec9f0f64a668255a6c15527ac09f6f119cafde60c7c4a39"
+      },
+      "response": {
+        "status": 200,
+        "internal_shim_header_stripped_by_gateway": {
+          "X-Sol-Audio-Milliseconds": "1000"
+        },
+        "json": {
+          "protocol_version": 2,
+          "request_id": "fedcba9876543210fedcba9876543210",
+          "profile_id": "indic-600m-ext2-r1-te",
+          "sample_rate": 16000,
+          "samples_len": 16000,
+          "audio_sha256": "0c92bddb4e96f3ea9ec9f0f64a668255a6c15527ac09f6f119cafde60c7c4a39",
+          "precision": "token_onset",
+          "text": "",
+          "fragments": []
+        }
+      }
+    }
+  }
+}

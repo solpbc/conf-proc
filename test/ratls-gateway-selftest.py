@@ -531,6 +531,35 @@ class RatlsGatewayTest(unittest.TestCase):
 
         self.assertEqual(MAX_AUDIO_BODY_BYTES, static_int(assignments[0]))
 
+    def test_audio_v2_caps_match_asr_shim_and_wire(self) -> None:
+        import ast
+        import ratls_gateway as gw
+        import speech_v2_wire
+
+        def read_static_const(filename: str, const_name: str) -> int:
+            tree = ast.parse((ROOT / filename).read_text(), filename=filename)
+            found = [
+                node.value
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == const_name for t in node.targets)
+            ]
+            self.assertEqual(len(found), 1, f"{filename}:{const_name} must be assigned once")
+
+            def eval_int(expr: ast.expr) -> int:
+                if isinstance(expr, ast.Constant) and type(expr.value) is int:
+                    return expr.value
+                if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+                    return eval_int(expr.left) * eval_int(expr.right)
+                self.fail(f"{filename}:{const_name} must be a static integer expression")
+
+            return eval_int(found[0])
+
+        self.assertEqual(gw.MAX_AUDIO_V2_BODY_BYTES, read_static_const("asr_shim.py", "MAX_V2_REQUEST_BYTES"))
+        self.assertEqual(gw.MAX_AUDIO_V2_BODY_BYTES, read_static_const("speech_v2_wire.py", "MAX_V2_REQUEST_BYTES"))
+        self.assertEqual(gw.MAX_AUDIO_V2_FALLBACK_MS, read_static_const("speech_v2_wire.py", "MAX_V2_WINDOW_MS"))
+        self.assertEqual(speech_v2_wire.MAX_V2_WINDOW_MS, 15000)
+
     def test_der_round_trip_and_strict_trailing_reject(self) -> None:
         evidence = CompositeEvidence(*[bytes([index]) for index in range(1, 13)])
         self.assertEqual(CompositeEvidence.from_der(evidence.to_der()), evidence)

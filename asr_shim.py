@@ -44,6 +44,7 @@ import logging
 import os
 import queue
 import re
+import signal
 import socket
 import subprocess
 import threading
@@ -65,6 +66,8 @@ MODEL_ID = "nvidia/parakeet-tdt-0.6b-v3"
 MAX_BATCH_HARD_CAP = 8  # locked constraint: micro-batch <= 8 for co-location
 # canonical 300s WAV is ~9.6 MB; allow validator tolerance + multipart framing
 MAX_REQUEST_BYTES = 11 * 1024 * 1024
+# canonical 15s v2 window WAV is ~480 KB; allow metadata + multipart framing
+MAX_V2_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_MULTIPART_PARTS = 8
 DEVICE_LABEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 # TDT/FastConformer frame stride: window_stride 0.01s x 8x subsampling
@@ -405,8 +408,9 @@ class AsrHandler(BaseHTTPRequestHandler):
                 },
             )
         elif self.path == "/metrics":
+            v2_depth = self.server.v2_pool.queue_depth() if self.server.v2_pool is not None else 0
             body = self.server.metrics.render(
-                worker.queue.qsize(), worker.ready.is_set()
+                worker.queue.qsize() + v2_depth, worker.ready.is_set()
             ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -416,7 +420,119 @@ class AsrHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not found"})
 
+    def _client_disconnected(self) -> bool:
+        try:
+            peeked = self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return peeked == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _handle_v2_post(self) -> None:
+        v2_pool = self.server.v2_pool
+        if v2_pool is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        import speech_v2_wire
+
+        metrics = self.server.metrics
+        length_header = self.headers.get("Content-Length")
+        if length_header is None or not length_header.strip().isdigit():
+            metrics.record_outcome("rejected")
+            self._send_json(
+                411,
+                speech_v2_wire.v2_error_payload("invalid_meta", "content-length required"),
+                close=True,
+            )
+            return
+        length = int(length_header)
+        if length > MAX_V2_REQUEST_BYTES:
+            metrics.record_outcome("too_large")
+            self._send_json(413, {"error": "request exceeds maximum size"}, close=True)
+            return
+        body = self.rfile.read(length)
+        if len(body) != length:
+            metrics.record_outcome("rejected")
+            self._send_json(
+                400,
+                speech_v2_wire.v2_error_payload("invalid_multipart", "truncated request body"),
+            )
+            return
+        content_type = self.headers.get("Content-Type", "")
+        boundary_match = re.search(
+            r'multipart/form-data;.*boundary="?([^";,\s]+)"?', content_type
+        )
+        if not boundary_match:
+            metrics.record_outcome("rejected")
+            self._send_json(
+                400,
+                speech_v2_wire.v2_error_payload("invalid_multipart", "expected multipart/form-data"),
+            )
+            return
+        try:
+            fields = parse_multipart(body, boundary_match.group(1).encode("latin-1"))
+        except MultipartReject:
+            metrics.record_outcome("rejected")
+            LOG.info("rejected multipart (%d bytes)", length)
+            self._send_json(
+                400,
+                speech_v2_wire.v2_error_payload("invalid_multipart", "invalid multipart request"),
+            )
+            return
+        try:
+            meta, profile, pcm_data, sample_count = speech_v2_wire.validate_v2_request(
+                fields, v2_pool.profiles
+            )
+        except speech_v2_wire.V2RequestReject as exc:
+            metrics.record_outcome("rejected")
+            LOG.info("rejected request (%d bytes)", length)
+            self._send_json(exc.status, speech_v2_wire.v2_error_payload(exc.reason, exc.message))
+            return
+
+        outcome_map = {
+            429: "backpressure",
+            503: "not_ready",
+            504: "timeout",
+            500: "error",
+        }
+        try:
+            response_bytes, decode_elapsed = v2_pool.submit(
+                meta,
+                profile,
+                pcm_data,
+                cancelled=self._client_disconnected,
+            )
+        except speech_v2_wire.V2PoolError as exc:
+            if exc.status == 499:
+                metrics.record_outcome("rejected")
+                self.close_connection = True
+                return
+            metrics.record_outcome(outcome_map.get(exc.status, "error"))
+            extra = {"Retry-After": exc.retry_after} if exc.retry_after else None
+            self._send_json(
+                exc.status,
+                speech_v2_wire.v2_error_payload(exc.reason, exc.message),
+                extra_headers=extra,
+            )
+            return
+
+        audio_seconds = sample_count / CANONICAL_SAMPLE_RATE
+        metrics.record_batch(1, decode_elapsed)
+        metrics.record_outcome("ok")
+        metrics.record_audio(audio_seconds, self.headers.get("x-sol-device"))
+        duration_ms = (sample_count * 1000 + CANONICAL_SAMPLE_RATE - 1) // CANONICAL_SAMPLE_RATE
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response_bytes)))
+        self.send_header("X-Sol-Audio-Milliseconds", str(duration_ms))
+        self.end_headers()
+        self.wfile.write(response_bytes)
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/v2/audio/transcriptions":
+            self._handle_v2_post()
+            return
         if self.path != "/v1/audio/transcriptions":
             self._send_json(404, {"error": "not found"})
             return
@@ -513,10 +629,12 @@ class AsrServer(ThreadingHTTPServer):
         request_timeout_s: float,
         *,
         inherited_socket: socket.socket | None = None,
+        v2_pool: Any = None,
     ) -> None:
         self.worker = worker
         self.metrics = metrics
         self.request_timeout_s = request_timeout_s
+        self.v2_pool = v2_pool
         if inherited_socket is None:
             super().__init__(address, AsrHandler)
         else:
@@ -532,6 +650,13 @@ class AsrServer(ThreadingHTTPServer):
             self.server_name = address[0]
             self.server_port = address[1]
 
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            if self.v2_pool is not None:
+                self.v2_pool.close()
+
 
 def create_server(
     address: tuple[str, int],
@@ -541,12 +666,13 @@ def create_server(
     batch_window_s: float = 0.10,
     max_queue: int = 64,
     request_timeout_s: float = 120.0,
+    v2_pool: Any = None,
 ) -> AsrServer:
     metrics = Metrics()
     worker = BatchWorker(
         transcriber_factory, metrics, max_batch, batch_window_s, max_queue
     )
-    server = AsrServer(address, worker, metrics, request_timeout_s)
+    server = AsrServer(address, worker, metrics, request_timeout_s, v2_pool=v2_pool)
     worker.start()
     return server
 
@@ -564,6 +690,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-queue", type=int, default=64)
     parser.add_argument("--request-timeout-s", type=float, default=120.0)
     parser.add_argument("--no-bf16", action="store_true")
+    parser.add_argument(
+        "--v2-profiles-config", default=None,
+        help="opt-in JSON config pinning speech v2 worker and enabled profiles",
+    )
     parser.add_argument(
         "--skip-cc-gate", action="store_true",
         help="dev/test only: skip the CC-PRODUCTION gate (never in the pool)",
@@ -584,6 +714,14 @@ def main() -> int:
     verify_model_sha256(args.model_path, args.model_sha256)
     LOG.info("model artifact sha256 verified")
 
+    v2_pool = None
+    if args.v2_profiles_config:
+        import speech_v2_wire
+
+        v2_config = speech_v2_wire.load_v2_profiles_config(args.v2_profiles_config)
+        v2_pool = speech_v2_wire.SpeechV2Pool(v2_config)
+        v2_pool.start_and_verify()
+
     def factory() -> NemoTranscriber:
         return NemoTranscriber(args.model_path, bf16=not args.no_bf16)
 
@@ -594,13 +732,21 @@ def main() -> int:
         batch_window_s=args.batch_window_s,
         max_queue=args.max_queue,
         request_timeout_s=args.request_timeout_s,
+        v2_pool=v2_pool,
     )
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     host, port = server.server_address[:2]
     print(json.dumps({"event": "listening", "host": host, "port": port}), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
     return 0
 
 

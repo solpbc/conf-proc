@@ -357,18 +357,28 @@ def unit_sglang(stage: str) -> str:
     return UNIT_SGLANG
 
 
-def unit_asr(stage: str) -> str:
+def unit_asr(stage: str, *, speech_v2_config: str | None = None) -> str:
+    unit = UNIT_ASR
+    if speech_v2_config is not None:
+        unit = unit.replace(
+            f"--model-sha256 {PARAKEET_SHA}\n",
+            f"--model-sha256 {PARAKEET_SHA} --v2-profiles-config {speech_v2_config}\n",
+            1,
+        )
     if stage in PROD_STAGES:
-        unit = UNIT_ASR.replace("[Service]\n", "[Service]\nEnvironment=PYTHONNOUSERSITE=1\n", 1)
+        unit = unit.replace("[Service]\n", "[Service]\nEnvironment=PYTHONNOUSERSITE=1\n", 1)
         return _require(unit, "spp-egress.service spp-gpu-bringup.service", "sppcontent.slice")
-    return UNIT_ASR
+    return unit
 
 
-def unit_gateway(stage: str) -> str:
+def unit_gateway(stage: str, *, enable_audio_v2: bool = False) -> str:
+    unit = UNIT_GATEWAY
+    if enable_audio_v2:
+        unit = unit.replace("--status-proofs\n", "--status-proofs --enable-audio-v2\n", 1)
     if stage not in PROD_STAGES:
-        return UNIT_GATEWAY
-    unit = UNIT_GATEWAY.replace("--collector-command /opt/conf-proc/run-collector.sh",
-                                "--collector-command /opt/spp/run-collector.sh")
+        return unit
+    unit = unit.replace("--collector-command /opt/conf-proc/run-collector.sh",
+                        "--collector-command /opt/spp/run-collector.sh")
     # PCR 11 carries systemd-pcrphase's boot-phase words, so the phase a quote is taken in is part
     # of what the owner pins. The gateway (the only thing that quotes) starts after the last
     # boot-time phase, "ready", is measured: every quote sees sysinit:ready.
@@ -866,6 +876,305 @@ RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "ratls_collec
                          "spp_health_push.py", "health-push-contract.json",
                          "ratls_gateway.py", "ratls_status_proofs.py", "status-proofs-contract.json",
                          "status-collateral/", "roots/amd/", "strict_wav.py", "usage_tally.py", "verifier.py")
+SPEECH_V2_RUNTIME_SOURCE: Final = ("speech_v2_wire.py",)
+
+
+def _resolve_workspace_input(workspace: Path, rel_path: object) -> Path:
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise SystemExit("speech-v2 manifest path must be a non-empty relative path")
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise SystemExit(f"speech-v2 manifest path escapes workspace: {rel_path!r}")
+    ws_resolved = workspace.resolve()
+    current = ws_resolved
+    for part in rel.parts:
+        current = current / part
+        if not current.exists() and not current.is_symlink():
+            raise SystemExit(f"speech-v2 manifest input missing: {rel_path!r}")
+        if current.is_symlink():
+            raise SystemExit(f"speech-v2 manifest input contains symlink component: {rel_path!r}")
+    resolved = current.resolve()
+    try:
+        resolved.relative_to(ws_resolved)
+    except ValueError as exc:
+        raise SystemExit(f"speech-v2 manifest path escapes workspace: {rel_path!r}") from exc
+    if not resolved.is_file():
+        raise SystemExit(f"speech-v2 manifest input is not a regular file: {rel_path!r}")
+    return resolved
+
+
+def verify_and_stage_speech_v2(
+    tree: Path,
+    manifest_path: Path,
+    workspace: Path,
+    *,
+    repo: Path = REPO,
+) -> tuple[str, list[dict[str, object]], dict[str, object]]:
+    """Verify pinned speech-v2 artifacts and stage them into the read-only rootfs."""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    import speech_v2_wire
+
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise SystemExit(f"speech-v2 manifest {manifest_path} is missing or a symlink")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = spp_disk.sha256_bytes(manifest_bytes)
+    try:
+        doc = speech_v2_wire.loads_strict_json(manifest_bytes)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SystemExit(f"speech-v2 manifest JSON invalid: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schema") != "sol-spp-speech-v2-manifest/v1":
+        raise SystemExit("speech-v2 manifest schema mismatch")
+    if doc.get("status") == "template_replace_all_placeholders_before_build":
+        raise SystemExit("speech-v2 manifest is still an unpopulated template")
+
+    runtime = doc.get("runtime", {})
+    if not isinstance(runtime, dict):
+        raise SystemExit("speech-v2 manifest runtime must be an object")
+    pool_size = speech_v2_wire._parse_bounded_int(runtime.get("pool_size", 1), "pool_size", 1, 4)
+    num_threads = speech_v2_wire._parse_bounded_int(runtime.get("num_threads", 4), "num_threads", 1, 16)
+    max_queue = speech_v2_wire._parse_bounded_int(runtime.get("max_queue", 4), "max_queue", 1, 32)
+    startup_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("startup_timeout_s", 30.0), "startup_timeout_s", 0.5, 300.0)
+    request_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("request_timeout_s", 30.0), "request_timeout_s", 0.1, 120.0)
+    shutdown_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("shutdown_timeout_s", 5.0), "shutdown_timeout_s", 0.1, 30.0)
+
+    worker = doc.get("worker")
+    if not isinstance(worker, dict):
+        raise SystemExit("speech-v2 manifest missing worker object")
+    worker_version = worker.get("version")
+    if not isinstance(worker_version, str) or not worker_version or "REPLACE_" in worker_version:
+        raise SystemExit("speech-v2 manifest missing worker version")
+
+    def _verify_file_entry(entry: object, label: str) -> tuple[str, Path, int, str]:
+        if not isinstance(entry, dict):
+            raise SystemExit(f"speech-v2 {label} must be an object")
+        fname = entry.get("filename")
+        if not speech_v2_wire.is_safe_plain_name(fname):
+            raise SystemExit(f"speech-v2 {label} invalid filename: {fname!r}")
+        size_bytes = entry.get("size_bytes")
+        sha_hex = entry.get("sha256")
+        if not speech_v2_wire.is_strict_int(size_bytes) or size_bytes < 1:
+            raise SystemExit(f"speech-v2 {label} invalid size_bytes")
+        if not isinstance(sha_hex, str) or not speech_v2_wire.HEX64_RE.match(sha_hex):
+            raise SystemExit(f"speech-v2 {label} invalid sha256")
+        src = _resolve_workspace_input(workspace, entry.get("path"))
+        actual_size = src.stat().st_size
+        if actual_size != size_bytes:
+            raise SystemExit(f"speech-v2 {label} size mismatch: expected {size_bytes}, got {actual_size}")
+        actual_sha = spp_disk.sha256_file(src)
+        if actual_sha != sha_hex:
+            raise SystemExit(f"speech-v2 {label} sha256 mismatch: expected {sha_hex}, got {actual_sha}")
+        return fname, src, size_bytes, sha_hex
+
+    origins: list[dict[str, object]] = []
+
+    # 1. Opt-in speech v2 runtime python module
+    conf_proc_dir = tree / "opt/conf-proc"
+    conf_proc_dir.mkdir(parents=True, exist_ok=True)
+    before_v2_py = _inventory_files(tree)
+    copy_tracked_source(repo, conf_proc_dir, SPEECH_V2_RUNTIME_SOURCE)
+    for rel in SPEECH_V2_RUNTIME_SOURCE:
+        if not (conf_proc_dir / rel).is_file():
+            raise SystemExit(f"speech-v2 tracked runtime file missing after copy: {rel}")
+    origins.append(
+        {
+            "kind": "git",
+            "name": "conf-proc-speech-v2",
+            "version": require_clean_repo(repo)[:12],
+            "sha256": manifest_sha,
+            "revision": require_clean_repo(repo),
+            "files": sorted(_inventory_files(tree) - before_v2_py),
+        }
+    )
+
+    # 2. Worker executable, private ORT library, and notices in /opt/spp/speech-worker/
+    worker_dir = tree / "opt/spp/speech-worker"
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    worker_dir.chmod(0o755)
+    before_worker = _inventory_files(tree)
+    seen_worker_names: set[str] = set()
+
+    w_name, w_src, w_size, w_sha = _verify_file_entry(worker.get("binary"), "worker.binary")
+    o_name, o_src, o_size, o_sha = _verify_file_entry(worker.get("ort_library"), "worker.ort_library")
+    if w_name.lower() == o_name.lower():
+        raise SystemExit("speech-v2 worker binary and ORT library filename collision")
+    seen_worker_names.update({w_name.lower(), o_name.lower()})
+    shutil.copyfile(w_src, worker_dir / w_name)
+    (worker_dir / w_name).chmod(0o555)
+    shutil.copyfile(o_src, worker_dir / o_name)
+    (worker_dir / o_name).chmod(0o444)
+
+    notices = worker.get("notices")
+    if not isinstance(notices, list) or not notices:
+        raise SystemExit("speech-v2 worker.notices must be a non-empty list")
+    for idx, notice_entry in enumerate(notices):
+        n_name, n_src, _n_size, _n_sha = _verify_file_entry(notice_entry, f"worker.notices[{idx}]")
+        if n_name.lower() in seen_worker_names:
+            raise SystemExit(f"speech-v2 worker filename collision: {n_name!r}")
+        seen_worker_names.add(n_name.lower())
+        shutil.copyfile(n_src, worker_dir / n_name)
+        (worker_dir / n_name).chmod(0o444)
+
+    origins.append(
+        {
+            "kind": "tree",
+            "name": "speech-v2-worker",
+            "version": worker_version,
+            "sha256": w_sha,
+            "revision": "",
+            "files": sorted(_inventory_files(tree) - before_worker),
+        }
+    )
+
+    # 3. Enabled speech v2 profiles in /opt/spp/models/speech-v2/<profile_id>/
+    profiles_raw = doc.get("profiles")
+    if not isinstance(profiles_raw, dict) or not profiles_raw:
+        raise SystemExit("speech-v2 manifest profiles must be a non-empty object")
+
+    runtime_profiles: dict[str, object] = {}
+    models_root = tree / "opt/spp/models/speech-v2"
+    models_root.mkdir(parents=True, exist_ok=True)
+    models_root.chmod(0o755)
+    for profile_id, p_entry in sorted(profiles_raw.items()):
+        if not speech_v2_wire.is_safe_plain_name(profile_id):
+            raise SystemExit(f"speech-v2 invalid profile_id: {profile_id!r}")
+        if not isinstance(p_entry, dict):
+            raise SystemExit(f"speech-v2 profile {profile_id!r} must be an object")
+        if p_entry.get("enabled") is not True:
+            raise SystemExit(f"speech-v2 disabled profile prohibited in manifest: {profile_id!r}")
+        adapter = p_entry.get("adapter")
+        if adapter not in speech_v2_wire.ALLOWED_ADAPTERS:
+            raise SystemExit(f"speech-v2 unsupported adapter for {profile_id!r}")
+        precision = p_entry.get("precision")
+        if precision not in speech_v2_wire.ALLOWED_PRECISIONS:
+            raise SystemExit(f"speech-v2 unsupported precision for {profile_id!r}")
+        sample_rate = speech_v2_wire._parse_bounded_int(
+            p_entry.get("sample_rate"), "sample_rate", 16000, 16000
+        )
+        max_window_samples = speech_v2_wire._parse_bounded_int(
+            p_entry.get("max_window_samples"), "max_window_samples", 1, speech_v2_wire.MAX_V2_WINDOW_SAMPLES
+        )
+        expected_vocab_size = p_entry.get("expected_vocab_size")
+        if expected_vocab_size is not None:
+            expected_vocab_size = speech_v2_wire._parse_bounded_int(
+                expected_vocab_size, "expected_vocab_size", 1, 10_000_000
+            )
+        expected_subsampling_factor = p_entry.get("expected_subsampling_factor")
+        if expected_subsampling_factor is not None:
+            expected_subsampling_factor = speech_v2_wire._parse_bounded_int(
+                expected_subsampling_factor, "expected_subsampling_factor", 1, 1024
+            )
+        members_raw = p_entry.get("members")
+        if not isinstance(members_raw, list) or len(members_raw) != 3:
+            raise SystemExit(f"speech-v2 profile {profile_id!r} must declare exactly 3 members")
+
+        prof_dir = models_root / profile_id
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        prof_dir.chmod(0o755)
+        before_prof = _inventory_files(tree)
+        seen_roles: set[str] = set()
+        seen_names: set[str] = set()
+        runtime_members: list[dict[str, object]] = []
+        for idx, member_entry in enumerate(members_raw):
+            if not isinstance(member_entry, dict):
+                raise SystemExit(f"speech-v2 profile {profile_id!r} member[{idx}] invalid")
+            role = member_entry.get("role")
+            if role not in speech_v2_wire.REQUIRED_MEMBER_ROLES or role in seen_roles:
+                raise SystemExit(f"speech-v2 profile {profile_id!r} invalid/duplicate role {role!r}")
+            m_name, m_src, m_size, m_sha = _verify_file_entry(
+                member_entry, f"profiles.{profile_id}.members[{idx}]"
+            )
+            if m_name.lower() in seen_names:
+                raise SystemExit(f"speech-v2 profile {profile_id!r} duplicate filename {m_name!r}")
+            seen_roles.add(role)
+            seen_names.add(m_name.lower())
+            shutil.copyfile(m_src, prof_dir / m_name)
+            (prof_dir / m_name).chmod(0o444)
+            runtime_members.append(
+                {
+                    "role": role,
+                    "filename": m_name,
+                    "size_bytes": m_size,
+                    "sha256": m_sha,
+                }
+            )
+        if seen_roles != speech_v2_wire.REQUIRED_MEMBER_ROLES:
+            raise SystemExit(f"speech-v2 profile {profile_id!r} missing required roles")
+
+        notice_name, notice_src, _notice_size, _notice_sha = _verify_file_entry(
+            p_entry.get("notice"), f"profiles.{profile_id}.notice"
+        )
+        if notice_name.lower() in seen_names:
+            raise SystemExit(f"speech-v2 profile {profile_id!r} notice filename collision")
+        shutil.copyfile(notice_src, prof_dir / notice_name)
+        (prof_dir / notice_name).chmod(0o444)
+
+        prof_digest = spp_disk.sha256_bytes(
+            json.dumps(runtime_members, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        origins.append(
+            {
+                "kind": "model",
+                "name": f"speech-v2-{profile_id}",
+                "version": "1",
+                "sha256": prof_digest,
+                "revision": prof_digest,
+                "files": sorted(_inventory_files(tree) - before_prof),
+            }
+        )
+        runtime_prof: dict[str, object] = {
+            "enabled": True,
+            "adapter": adapter,
+            "precision": precision,
+            "generation_dir": f"/opt/spp/models/speech-v2/{profile_id}",
+            "sample_rate": sample_rate,
+            "max_window_samples": max_window_samples,
+            "members": runtime_members,
+        }
+        if expected_vocab_size is not None:
+            runtime_prof["expected_vocab_size"] = expected_vocab_size
+        if expected_subsampling_factor is not None:
+            runtime_prof["expected_subsampling_factor"] = expected_subsampling_factor
+        runtime_profiles[profile_id] = runtime_prof
+
+    # 4. Runtime config file in /etc/spp/speech-v2-profiles.json
+    cfg_rel = "/etc/spp/speech-v2-profiles.json"
+    cfg_path = tree / "etc/spp/speech-v2-profiles.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    before_cfg = _inventory_files(tree)
+    runtime_cfg = {
+        "worker_executable": f"/opt/spp/speech-worker/{w_name}",
+        "worker_sha256": w_sha,
+        "worker_size_bytes": w_size,
+        "ort_library": f"/opt/spp/speech-worker/{o_name}",
+        "ort_sha256": o_sha,
+        "ort_size_bytes": o_size,
+        "pool_size": pool_size,
+        "num_threads": num_threads,
+        "max_queue": max_queue,
+        "startup_timeout_s": startup_timeout_s,
+        "request_timeout_s": request_timeout_s,
+        "shutdown_timeout_s": shutdown_timeout_s,
+        "profiles": runtime_profiles,
+    }
+    cfg_path.write_text(canonical_dumps(runtime_cfg), encoding="utf-8")
+    cfg_path.chmod(0o444)
+    origins.append(
+        {
+            "kind": "recipe",
+            "name": "speech-v2-config",
+            "version": "1",
+            "sha256": spp_disk.sha256_file(cfg_path),
+            "revision": "",
+            "files": sorted(_inventory_files(tree) - before_cfg),
+        }
+    )
+
+    meta = {
+        "speech_v2_manifest_sha256": manifest_sha,
+        "speech_v2_profiles": sorted(runtime_profiles.keys()),
+    }
+    return cfg_rel, origins, meta
 
 
 def copy_tracked_source(repo: Path, dest: Path, allow: tuple[str, ...] = RUNTIME_SOURCE) -> None:
@@ -894,7 +1203,12 @@ def copy_tracked_source(repo: Path, dest: Path, allow: tuple[str, ...] = RUNTIME
 
 
 def assemble_serving_rootfs(
-    work: Path, stage: str, paths: dict[str, Path]
+    work: Path,
+    stage: str,
+    paths: dict[str, Path],
+    *,
+    enable_audio_v2: bool = False,
+    speech_v2_config: str | None = None,
 ) -> tuple[Path, list[dict[str, object]]]:
     tree = work / "rootfs-tree"
     tree.mkdir(parents=True, exist_ok=True)
@@ -1093,8 +1407,12 @@ def assemble_serving_rootfs(
     )
 
     # Base units & scripts
-    (tree / "etc/systemd/system/spp-gateway.service").write_text(unit_gateway(stage))
-    (tree / "etc/systemd/system/spp-asr.service").write_text(unit_asr(stage))
+    (tree / "etc/systemd/system/spp-gateway.service").write_text(
+        unit_gateway(stage, enable_audio_v2=enable_audio_v2)
+    )
+    (tree / "etc/systemd/system/spp-asr.service").write_text(
+        unit_asr(stage, speech_v2_config=speech_v2_config)
+    )
     (tree / "etc/systemd/system/sglang.service").write_text(unit_sglang(stage))
     stage_model = tree / "opt/spp/stage-model.sh"
     stage_model.parent.mkdir(parents=True, exist_ok=True)
@@ -1287,9 +1605,29 @@ def assemble_rootfs_2h(work: Path, paths: dict[str, Path]) -> Path:
 
 
 def assemble_rootfs_prod(
-    work: Path, paths: dict[str, Path], stage: str = "prod"
-) -> tuple[Path, list[dict[str, object]]]:
-    tree, origins = assemble_serving_rootfs(work, "prod", paths)
+    work: Path,
+    paths: dict[str, Path],
+    stage: str = "prod",
+    *,
+    speech_v2_manifest: Path | None = None,
+    workspace: Path | None = None,
+) -> tuple[Path, list[dict[str, object]], dict[str, object]]:
+    speech_v2_cfg_path = "/etc/spp/speech-v2-profiles.json" if speech_v2_manifest is not None else None
+    tree, origins = assemble_serving_rootfs(
+        work,
+        "prod",
+        paths,
+        enable_audio_v2=speech_v2_manifest is not None,
+        speech_v2_config=speech_v2_cfg_path,
+    )
+    speech_v2_meta: dict[str, object] = {}
+    if speech_v2_manifest is not None:
+        if workspace is None:
+            raise SystemExit("workspace is required when --speech-v2-manifest is provided")
+        speech_v2_cfg_path, v2_origins, speech_v2_meta = verify_and_stage_speech_v2(
+            tree, speech_v2_manifest, workspace
+        )
+        origins.extend(v2_origins)
     if stage == "prodtrace":
         before_trace = _inventory_files(tree)
         (tree / "etc/systemd/system/spp-trace-report.service").write_text(TRACE_UNIT)
@@ -1328,8 +1666,11 @@ def assemble_rootfs_prod(
     health_tmpfiles.write_text("d /run/spp-health 0750 spp-gateway spp-health -\n")
     build_id = tree / "etc/spp/build-id"
     build_id.parent.mkdir(parents=True, exist_ok=True)
-    build_id.write_text(hashlib.sha256((require_clean_repo(REPO) + "\0" + stage).encode("ascii")).hexdigest() + "\n")
-    smoke_imports(tree)
+    build_id_input = require_clean_repo(REPO) + "\0" + stage
+    if speech_v2_meta:
+        build_id_input += "\0" + str(speech_v2_meta["speech_v2_manifest_sha256"])
+    build_id.write_text(hashlib.sha256(build_id_input.encode("ascii")).hexdigest() + "\n")
+    smoke_imports(tree, speech_v2_config=speech_v2_cfg_path)
 
     # Ensure all files currently in tree are accounted for
     all_current = _inventory_files(tree)
@@ -1348,7 +1689,7 @@ def assemble_rootfs_prod(
                 "files": sorted(unclaimed),
             }
         )
-    return tree, origins
+    return tree, origins, speech_v2_meta
 
 
 
@@ -1414,7 +1755,7 @@ ExecStart=/usr/bin/chmod 0660 /dev/tpmrm0
             temp.replace(path)
 
 
-def smoke_imports(tree: Path) -> None:
+def smoke_imports(tree: Path, *, speech_v2_config: str | None = None) -> None:
     """Each interpreter in the image imports what its unit runs, executed inside the image tree
     with that unit's environment and no network. A missing library or module fails the build
     here rather than restart-looping on the H100."""
@@ -1422,10 +1763,15 @@ def smoke_imports(tree: Path) -> None:
             "--tmpfs", "/tmp", "--unshare-net", "--die-with-parent", "--chdir", "/run", "--", "/usr/bin/env", "-i",
             "PATH=/usr/bin:/bin", "HOME=/run", "TMPDIR=/tmp", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1",
             "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1"]
+    asr_check = "import _decimal, lhotse, nemo.collections.asr, asr_shim"
+    if speech_v2_config is not None:
+        asr_check += (
+            f"; import speech_v2_wire; speech_v2_wire.load_v2_profiles_config({speech_v2_config!r})"
+        )
     checks = [
         ("asr", ["PYTHONPATH=/opt/asr-site-packages:/opt/conf-proc", "LD_LIBRARY_PATH=/opt/asr-libs",
                  "/opt/asr-root/usr/bin/python3.10", "-c",
-                 "import _decimal, lhotse, nemo.collections.asr, asr_shim"]),
+                 asr_check]),
         ("gateway", ["PYTHONPATH=/opt/conf-proc:/opt/spp/pydeps", "/usr/bin/python3", "-c",
                      "import OpenSSL, cryptography, ratls_gateway, ratls_status_proofs; "
                      "ratls_status_proofs.Collateral()"]),
@@ -1744,11 +2090,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Use ephemeral RSA key instead of vault signer",
     )
+    parser.add_argument(
+        "--speech-v2-manifest",
+        type=Path,
+        default=None,
+        help="Opt-in speech v2 manifest JSON pinning worker, ORT, notices, and enabled profiles (prod/prodtrace only)",
+    )
     args = parser.parse_args(argv)
     # Directory and file modes in the image must not depend on the builder's umask.
     os.umask(0o022)
 
     stage = args.stage
+    if args.speech_v2_manifest is not None and stage not in PROD_STAGES:
+        raise SystemExit("--speech-v2-manifest is only supported with prod or prodtrace stages")
     ws = (
         args.workspace
         or (Path(os.environ["SPP_APPLIANCE_WORKSPACE"]) if "SPP_APPLIANCE_WORKSPACE" in os.environ else None)
@@ -1784,6 +2138,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Assemble Rootfs
     origins: list[dict[str, object]] = []
+    speech_v2_meta: dict[str, object] = {}
     if stage == "1a":
         marker_bin = compile_marker(work)
         tree = build_rootfs_tree(work, marker_bin)
@@ -1795,7 +2150,13 @@ def main(argv: list[str] | None = None) -> int:
         tree = assemble_rootfs_2h(work, paths)
         rootfs = build_squashfs_1b(work, tree, build_epoch=BUILD_EPOCH, resume=args.resume, command_prefix=cmd_prefix)
     elif stage in PROD_STAGES:
-        tree, origins = assemble_rootfs_prod(work, paths, stage)
+        tree, origins, speech_v2_meta = assemble_rootfs_prod(
+            work,
+            paths,
+            stage,
+            speech_v2_manifest=args.speech_v2_manifest,
+            workspace=ws,
+        )
         rootfs = build_squashfs_1b(work, tree, build_epoch=BUILD_EPOCH, resume=args.resume, command_prefix=cmd_prefix)
     else:
         raise SystemExit(f"unknown stage {stage}")
@@ -1937,6 +2298,8 @@ def main(argv: list[str] | None = None) -> int:
         "partuuids": partuuids,
         "build_environment": build_environment(),
     }
+    if speech_v2_meta:
+        manifest.update(speech_v2_meta)
 
     manifest_file = work / "build-manifest.json"
     manifest_file.write_text(canonical_dumps(manifest))

@@ -1,0 +1,100 @@
+{
+  "schema": "sol-spp-speech-v2-manifest/v1",
+  "status": "template_replace_all_placeholders_before_build",
+  "runtime": {
+    "pool_size": 1,
+    "num_threads": 4,
+    "max_queue": 4,
+    "startup_timeout_s": 30.0,
+    "request_timeout_s": 30.0,
+    "shutdown_timeout_s": 5.0
+  },
+  "worker": {
+    "version": "REPLACE_WITH_RELEASED_WORKER_VERSION",
+    "source_closure": {
+      "sherpa_onnx_version": "2.0.3",
+      "onnxruntime_version": "1.31.0",
+      "provider": "cpu",
+      "telemetry_disabled": true
+    },
+    "binary": {
+      "filename": "solstone-speech-worker",
+      "path": "REPLACE_WITH_WORKSPACE_REL_PATH/solstone-speech-worker",
+      "size_bytes": 0,
+      "sha256": "REPLACE_WITH_64_HEX_SHA256"
+    },
+    "ort_library": {
+      "filename": "libonnxruntime.so.1.31.0",
+      "path": "REPLACE_WITH_WORKSPACE_REL_PATH/libonnxruntime.so.1.31.0",
+      "size_bytes": 0,
+      "sha256": "REPLACE_WITH_64_HEX_SHA256"
+    },
+    "notices": [
+      {
+        "filename": "LICENSE",
+        "path": "REPLACE_WITH_WORKSPACE_REL_PATH/LICENSE",
+        "size_bytes": 0,
+        "sha256": "REPLACE_WITH_64_HEX_SHA256"
+      },
+      {
+        "filename": "ORT-LICENSE",
+        "path": "REPLACE_WITH_WORKSPACE_REL_PATH/ORT-LICENSE",
+        "size_bytes": 0,
+        "sha256": "REPLACE_WITH_64_HEX_SHA256"
+      },
+      {
+        "filename": "ORT-ThirdPartyNotices.txt",
+        "path": "REPLACE_WITH_WORKSPACE_REL_PATH/ORT-ThirdPartyNotices.txt",
+        "size_bytes": 0,
+        "sha256": "REPLACE_WITH_64_HEX_SHA256"
+      },
+      {
+        "filename": "SOURCE-DIRECTIONS.md",
+        "path": "REPLACE_WITH_WORKSPACE_REL_PATH/SOURCE-DIRECTIONS.md",
+        "size_bytes": 0,
+        "sha256": "REPLACE_WITH_64_HEX_SHA256"
+      }
+    ]
+  },
+  "profiles": {
+    "indic-600m-ext2-r1-te": {
+      "enabled": true,
+      "adapter": "sherpa-nemo-ctc-v1",
+      "precision": "token_onset",
+      "sample_rate": 16000,
+      "max_window_samples": 240000,
+      "overlap_samples": 24000,
+      "expected_vocab_size": 5633,
+      "expected_subsampling_factor": 8,
+      "members": [
+        {
+          "role": "graph",
+          "filename": "te.int8.onnx",
+          "path": "REPLACE_WITH_WORKSPACE_REL_PATH/te.int8.onnx",
+          "size_bytes": 1971905,
+          "sha256": "5c8bba0e068280e48ad58afaee94fb81b4afd11a8cea170f2a14955f42fb4a78"
+        },
+        {
+          "role": "external_weights",
+          "filename": "indic-conformer-600m.int8.weights",
+          "path": "REPLACE_WITH_WORKSPACE_REL_PATH/indic-conformer-600m.int8.weights",
+          "size_bytes": 656665408,
+          "sha256": "27dfadda9f0c738eae113128054a8be5f278786f34544ef6be1c2b731a567a52"
+        },
+        {
+          "role": "tokens",
+          "filename": "tokens.txt",
+          "path": "REPLACE_WITH_WORKSPACE_REL_PATH/tokens.txt",
+          "size_bytes": 68875,
+          "sha256": "d4130fcac3d8300b5c225070b01a23487087835465b6898ea5ebf7023e7e55b4"
+        }
+      ],
+      "notice": {
+        "filename": "NOTICE.txt",
+        "path": "REPLACE_WITH_WORKSPACE_REL_PATH/NOTICE.txt",
+        "size_bytes": 0,
+        "sha256": "REPLACE_WITH_64_HEX_SHA256"
+      }
+    }
+  }
+}

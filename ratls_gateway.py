@@ -108,6 +108,9 @@ RELAY_CHUNK_BYTES = 65536
 # tear down the whole attested channel (CSO A7 F1). Audio route only — chat
 # bodies (base64 frames) legitimately exceed this.
 MAX_AUDIO_BODY_BYTES = 11 * 1024 * 1024
+# Mirrors asr_shim.MAX_V2_REQUEST_BYTES and speech_v2_wire.MAX_V2_WINDOW_MS.
+MAX_AUDIO_V2_BODY_BYTES = 2 * 1024 * 1024
+MAX_AUDIO_V2_FALLBACK_MS = 15000
 # Keep-alive drain ceiling: a mildly oversized body is drained so the channel
 # survives its own 413; a declared length beyond this closes the channel.
 MAX_AUDIO_DRAIN_BYTES = 64 * 1024 * 1024
@@ -857,13 +860,13 @@ def _send_occupancy_error(client) -> None:
                    f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
 
 
-def _audio_duration(headers: dict[bytes, list[bytes]]) -> int:
+def _audio_duration(headers: dict[bytes, list[bytes]], max_ms: int = 330_000) -> int:
     values = headers.get(b"x-sol-audio-milliseconds", [])
     if len(values) == 1 and re.fullmatch(rb"[0-9]{1,6}", values[0]):
         value = int(values[0])
-        if value <= 330_000:
+        if value <= max_ms:
             return value
-    return 330_000
+    return max_ms
 
 
 def _http_relay(
@@ -876,6 +879,7 @@ def _http_relay(
     channel_started: float,
     tally: ChatTally,
     allowance: Allowance,
+    enable_audio_v2: bool = False,
 ) -> None:
     """Serial per-request HTTP/1.1 relay over the one admitted channel.
 
@@ -950,9 +954,22 @@ def _http_relay(
         if (method, path) == (b"POST", b"/v1/chat/completions"):
             target = default_upstream
             is_audio = False
+            is_audio_v2 = False
+            audio_body_cap = MAX_AUDIO_BODY_BYTES
         elif (method, path) == (b"POST", b"/v1/audio/transcriptions") and audio_upstream is not None:
             target = audio_upstream
             is_audio = True
+            is_audio_v2 = False
+            audio_body_cap = MAX_AUDIO_BODY_BYTES
+        elif (
+            enable_audio_v2
+            and (method, path) == (b"POST", b"/v2/audio/transcriptions")
+            and audio_upstream is not None
+        ):
+            target = audio_upstream
+            is_audio = True
+            is_audio_v2 = True
+            audio_body_cap = MAX_AUDIO_V2_BODY_BYTES
         else:
             if client_wants_close or body_length > MAX_AUDIO_DRAIN_BYTES:
                 _send_relay_404(client, close=True)
@@ -961,9 +978,9 @@ def _http_relay(
             if not _drain_exact(reader, body_length):
                 return
             continue
-        if is_audio and body_length > MAX_AUDIO_BODY_BYTES:
-            # Relay-level reject-before-read (see MAX_AUDIO_BODY_BYTES): the
-            # upstream is never opened, and the body is never forwarded.
+        if is_audio and body_length > audio_body_cap:
+            # Relay-level reject-before-read: the upstream is never opened,
+            # and the body is never forwarded.
             if client_wants_close or body_length > MAX_AUDIO_DRAIN_BYTES:
                 _send_relay_413(client, close=True)
                 return
@@ -977,7 +994,8 @@ def _http_relay(
         except OccupancyExceeded:
             _send_occupancy_error(client)
             return
-        work_started, completed, status, duration_ms, walker = False, False, 0, 330_000, None
+        audio_max_ms = MAX_AUDIO_V2_FALLBACK_MS if is_audio_v2 else 330_000
+        work_started, completed, status, duration_ms, walker = False, False, 0, audio_max_ms, None
         try:
             if lease is not None:
                 _wait_allowance(client, lease.delay)
@@ -1015,7 +1033,7 @@ def _http_relay(
                     if 100 <= status < 200:
                         continue  # interim response; the real one follows
                     response_headers = _parse_relay_headers(response_lines[1:])
-                    duration_ms = _audio_duration(response_headers)
+                    duration_ms = _audio_duration(response_headers, max_ms=audio_max_ms)
                     mode, length = _response_body_mode(status, method, response_headers)
                     if not is_audio:
                         walker = UsageWalker()
@@ -1128,6 +1146,7 @@ class GatewayServer(socketserver.ThreadingTCPServer):
         admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,
         tally: ChatTally | None = None,
         status_cache: ProofCache | None = None,
+        enable_audio_v2: bool = False,
     ) -> None:
         self.status_cache = status_cache
         self.collector = collector
@@ -1135,6 +1154,7 @@ class GatewayServer(socketserver.ThreadingTCPServer):
         self.upstream = upstream
         self.socket_timeout = socket_timeout
         self.audio_upstream = audio_upstream
+        self.enable_audio_v2 = enable_audio_v2
         self.channel_lifetime = channel_lifetime
         self.channel_force_close_grace = channel_force_close_grace
         self.admission_timeout = admission_timeout
@@ -1214,6 +1234,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
                 channel_started,
                 self.server.tally,
                 self.server.allowance,
+                self.server.enable_audio_v2,
             )
         except Exception as exc:
             if isinstance(exc, StatusUnavailable):
@@ -1290,6 +1311,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--audio-upstream-port", type=int, default=None,
         help="route /v1/audio/* to this loopback upstream (enables the "
         "per-request HTTP relay; omit for the single-upstream opaque tunnel)",
+    )
+    parser.add_argument(
+        "--enable-audio-v2",
+        action="store_true",
+        help="opt-in: route POST /v2/audio/transcriptions to the audio upstream",
     )
     parser.add_argument("--metrics-host", default="127.0.0.1")
     parser.add_argument("--metrics-port", type=int, default=9100)
@@ -1376,6 +1402,7 @@ def main() -> int:
             admission_timeout=args.admission_timeout_seconds,
             tally=tally,
             status_cache=status_cache,
+            enable_audio_v2=args.enable_audio_v2,
         ) as server:
             host, port = server.server_address
             print(json.dumps({"event": "listening", "host": host, "port": port}), flush=True)
