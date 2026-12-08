@@ -71,6 +71,7 @@ META_KEYS = frozenset(
         "audio_sha256",
     }
 )
+FRAGMENT_REQUIRED_KEYS = frozenset({"join", "start_sample", "end_sample"})
 FRAGMENT_KEYS = frozenset({"join", "start_sample", "end_sample", "confidence"})
 CONFIG_KEYS = frozenset(
     {
@@ -600,12 +601,15 @@ def validate_decode_payload(
     previous_start = 0
     joined_parts: list[str] = []
     for item in fragments:
-        if not isinstance(item, dict) or set(item.keys()) != FRAGMENT_KEYS:
+        if not isinstance(item, dict):
+            raise SpchProtocolError("invalid fragment keys")
+        item_keys = set(item.keys())
+        if not (FRAGMENT_REQUIRED_KEYS <= item_keys <= FRAGMENT_KEYS):
             raise SpchProtocolError("invalid fragment keys")
         join_text = item["join"]
         start_sample = item["start_sample"]
         end_sample = item["end_sample"]
-        confidence = item["confidence"]
+        confidence = item.get("confidence")
         if not isinstance(join_text, str) or not join_text:
             raise SpchProtocolError("invalid fragment join")
         if not is_strict_int(start_sample) or not is_strict_int(end_sample):

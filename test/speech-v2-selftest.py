@@ -219,7 +219,16 @@ def main():
             return 1
 
         if actual_sha == tone_f32_sha:
-            payload = golden_payload
+            # Mirror solstone-core-speech-wire's skip_serializing_if = "Option::is_none"
+            # by omitting null confidence on SPCH v1; speech_v2_wire normalizes to null on HTTP v2.
+            payload = {
+                "precision": golden_payload["precision"],
+                "text": golden_payload["text"],
+                "fragments": [
+                    {k: v for k, v in frag.items() if not (k == "confidence" and v is None)}
+                    for frag in golden_payload["fragments"]
+                ],
+            }
         elif actual_sha == silence_f32_sha or all(b == 0 for b in body):
             payload = {"precision": "token_onset", "text": "", "fragments": []}
         else:
