@@ -341,6 +341,16 @@ def main():
         prof_ctrl = dict(ctrl)
         prof_ctrl.update(ctrl.get("profiles", {}).get(profile_id, {}))
         mode = prof_ctrl.get("mode", "normal")
+        gate_entered = prof_ctrl.get("gate_entered_file")
+        gate_release = prof_ctrl.get("gate_release_file")
+        if gate_entered:
+            with open(gate_entered, "a", encoding="utf-8") as gf:
+                gf.write(f"{hdr['request_id']}\n")
+                gf.flush()
+        if gate_release:
+            gate_deadline = time.monotonic() + 15.0
+            while not os.path.exists(gate_release) and time.monotonic() < gate_deadline:
+                time.sleep(0.01)
         delay_s = float(prof_ctrl.get("delay_s", 0.0))
         if delay_s > 0:
             time.sleep(delay_s)
@@ -3032,11 +3042,11 @@ class TransducerSchemaAndMultiProfileTest(unittest.TestCase):
             env_partial.cleanup()
 
         # 2. Live multi-profile pool (Indic 15s + Thai 30s + Mandarin 30s): intake bounds, fault isolation, direct shim headers, metrics hygiene
-        env = FakeMultiProfileV2Environment(max_queue=1, request_timeout_s=0.7, startup_timeout_s=3.0)
+        env = FakeMultiProfileV2Environment(max_queue=1, request_timeout_s=2.0, startup_timeout_s=3.0)
         cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
         pool = speech_v2_wire.SpeechV2Pool(cfg)
         pool.start_and_verify()
-        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, v2_pool=pool)
+        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, request_timeout_s=2.0, v2_pool=pool)
         port = shim.server_address[1]
         t = threading.Thread(target=shim.serve_forever, daemon=True)
         t.start()
@@ -3076,7 +3086,15 @@ class TransducerSchemaAndMultiProfileTest(unittest.TestCase):
             self.assertNotIn("x-sol-audio-milliseconds", hdrs_te_hi)
 
             # Fault isolation: hang Mandarin (504) while Indic, Thai, and v1 Parakeet continue serving 200 OK
-            env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "hang_decode"}})
+            zh_hang_entered = env.root / "zh-hang.entered"
+            env.set_control(
+                profiles={
+                    "x-asr-zh-en-ext2-r1-zh-hans": {
+                        "mode": "hang_decode",
+                        "gate_entered_file": str(zh_hang_entered),
+                    }
+                }
+            )
             zh_res: list[tuple[int, dict[str, str]]] = []
             pcm_22500 = bytes(360_000 * 2)
             wav_22500 = build_canonical_wav(pcm_22500)
@@ -3088,13 +3106,16 @@ class TransducerSchemaAndMultiProfileTest(unittest.TestCase):
 
             th_hang = threading.Thread(target=_call_zh_hang)
             th_hang.start()
-            time.sleep(0.1)
+            hang_dl = time.monotonic() + 5.0
+            while not (zh_hang_entered.exists() and zh_hang_entered.read_text(encoding="utf-8").strip()) and time.monotonic() < hang_dl:
+                time.sleep(0.01)
+            self.assertTrue(zh_hang_entered.exists() and zh_hang_entered.read_text(encoding="utf-8").strip())
             # Sibling profiles & v1 still succeed while Mandarin hangs!
             st_te, _, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="indic-600m-ext2-r1-te"), wav_1s))
             st_th, _, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), wav_1s))
             st_v1, _, _ = _post("/v1/audio/transcriptions", build_v1_multipart(wav_1s))
             self.assertEqual((st_te, st_th, st_v1), (200, 200, 200))
-            th_hang.join(timeout=5.0)
+            th_hang.join(timeout=8.0)
             self.assertEqual(zh_res[0][0], 504)
             self.assertEqual(zh_res[0][1].get("x-sol-audio-milliseconds"), "22500")
 
@@ -3122,21 +3143,61 @@ class TransducerSchemaAndMultiProfileTest(unittest.TestCase):
             while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < deadline:
                 time.sleep(0.05)
 
-            # Direct shim 429 omits X-Sol-Audio-Milliseconds
-            env.set_control(profiles={"pathumma-0.6b-ext2-r1-th": {"delay_s": 0.45}})
+            # Direct shim 429 omits X-Sol-Audio-Milliseconds (deterministically gated:
+            # request A enters Thai worker and blocks on release file, request B occupies
+            # Thai's single queue slot, request C synchronously hits 429, then A & B release -> 200).
+            th_entered = env.root / "th-429.entered"
+            th_release = env.root / "th-429.release"
+            env.set_control(
+                profiles={
+                    "pathumma-0.6b-ext2-r1-th": {
+                        "gate_entered_file": str(th_entered),
+                        "gate_release_file": str(th_release),
+                    }
+                }
+            )
             th_body = build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), wav_1s)
-            bgs = [threading.Thread(target=_post, args=("/v2/audio/transcriptions", th_body)) for _ in range(2)]
-            for bt in bgs:
-                bt.start()
-            dq = time.monotonic() + 2.0
-            while pool.queue_depth() < 1 and time.monotonic() < dq:
-                time.sleep(0.02)
-            st_429, hdrs_429, _ = _post("/v2/audio/transcriptions", th_body)
-            self.assertEqual(st_429, 429)
-            self.assertNotIn("x-sol-audio-milliseconds", hdrs_429)
-            env.set_control(profiles={})
-            for bt in bgs:
-                bt.join(timeout=5.0)
+            res_a: list[tuple[int, dict[str, str]]] = []
+            res_b: list[tuple[int, dict[str, str]]] = []
+
+            def _call_th(out_list: list[tuple[int, dict[str, str]]]) -> None:
+                s, h, _ = _post("/v2/audio/transcriptions", th_body)
+                out_list.append((s, h))
+
+            th_a = threading.Thread(target=_call_th, args=(res_a,))
+            th_b = threading.Thread(target=_call_th, args=(res_b,))
+            try:
+                th_a.start()
+                dl_a = time.monotonic() + 5.0
+                while not (th_entered.exists() and th_entered.read_text(encoding="utf-8").strip()) and time.monotonic() < dl_a:
+                    time.sleep(0.01)
+                self.assertTrue(
+                    th_entered.exists() and th_entered.read_text(encoding="utf-8").strip(),
+                    "request A did not enter fake Thai worker before gate deadline",
+                )
+
+                th_b.start()
+                dl_b = time.monotonic() + 5.0
+                while pool._queues["pathumma-0.6b-ext2-r1-th"].qsize() < 1 and time.monotonic() < dl_b:
+                    time.sleep(0.01)
+                self.assertEqual(pool._queues["pathumma-0.6b-ext2-r1-th"].qsize(), 1)
+                self.assertEqual(pool.queue_depth(), 1)
+
+                st_429, hdrs_429, _ = _post("/v2/audio/transcriptions", th_body)
+                self.assertEqual(st_429, 429)
+                self.assertNotIn("x-sol-audio-milliseconds", hdrs_429)
+            finally:
+                env.set_control(profiles={})
+                th_release.write_text("release\n", encoding="utf-8")
+                th_a.join(timeout=5.0)
+                if th_b.is_alive() or res_b:
+                    th_b.join(timeout=5.0)
+            self.assertEqual(len(res_a), 1)
+            self.assertEqual(res_a[0][0], 200)
+            self.assertEqual(res_a[0][1].get("x-sol-audio-milliseconds"), "1000")
+            self.assertEqual(len(res_b), 1)
+            self.assertEqual(res_b[0][0], 200)
+            self.assertEqual(res_b[0][1].get("x-sol-audio-milliseconds"), "1000")
 
             # Metrics & /v1/audio/models hygiene
             mst, _, mbody = http_request(port, "GET", "/metrics")
@@ -3241,24 +3302,42 @@ class MixedRelayDurationAccountingTest(unittest.TestCase):
                 while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < dl:
                     time.sleep(0.05)
 
-                # Queued 504 on 22.5s Thai clip -> charges actual 22,500 ms
-                env.set_control(profiles={"pathumma-0.6b-ext2-r1-th": {"delay_s": 0.9}})
+                # Queued 504 on 22.5s Thai clip -> charges actual 22,500 ms (deterministically gated)
+                q504_entered = env.root / "th-q504.entered"
+                q504_release = env.root / "th-q504.release"
+                env.set_control(
+                    profiles={
+                        "pathumma-0.6b-ext2-r1-th": {
+                            "gate_entered_file": str(q504_entered),
+                            "gate_release_file": str(q504_release),
+                        }
+                    }
+                )
                 th_1s_body = build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), build_canonical_wav(pcm_1s))
                 bg = threading.Thread(
                     target=http_request,
                     args=(shim_port, "POST", "/v2/audio/transcriptions", th_1s_body, {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"}),
                 )
-                bg.start()
-                time.sleep(0.1)
-                st_q504, h_q504, _ = send_tls_post(
-                    conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_225, profile_id="pathumma-0.6b-ext2-r1-th"), build_canonical_wav(pcm_225))
-                )
-                self.assertEqual(st_q504, 504)
-                self.assertNotIn("x-sol-audio-milliseconds", h_q504)
-                expected += allowance_mod.audio_units(22500, auth.policy)
-                self.assertEqual(allowance_used(gw), expected)
-                env.set_control(profiles={})
-                bg.join(timeout=5.0)
+                try:
+                    bg.start()
+                    dl_q = time.monotonic() + 5.0
+                    while not (q504_entered.exists() and q504_entered.read_text(encoding="utf-8").strip()) and time.monotonic() < dl_q:
+                        time.sleep(0.01)
+                    self.assertTrue(
+                        q504_entered.exists() and q504_entered.read_text(encoding="utf-8").strip(),
+                        "background Thai request did not enter worker before gate deadline",
+                    )
+                    st_q504, h_q504, _ = send_tls_post(
+                        conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_225, profile_id="pathumma-0.6b-ext2-r1-th"), build_canonical_wav(pcm_225))
+                    )
+                    self.assertEqual(st_q504, 504)
+                    self.assertNotIn("x-sol-audio-milliseconds", h_q504)
+                    expected += allowance_mod.audio_units(22500, auth.policy)
+                    self.assertEqual(allowance_used(gw), expected)
+                finally:
+                    env.set_control(profiles={})
+                    q504_release.write_text("release\n", encoding="utf-8")
+                    bg.join(timeout=5.0)
             finally:
                 conn.close()
                 raw.close()
