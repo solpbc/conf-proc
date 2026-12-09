@@ -357,13 +357,26 @@ def unit_sglang(stage: str) -> str:
     return UNIT_SGLANG
 
 
+def _replace_once(text: str, before: str, after: str, *, label: str) -> str:
+    if text.count(before) != 1:
+        raise ValueError(f"{label} replacement anchor missing or ambiguous: {before!r}")
+    return text.replace(before, after, 1)
+
+
 def unit_asr(stage: str, *, speech_v2_config: str | None = None) -> str:
     unit = UNIT_ASR
     if speech_v2_config is not None:
-        unit = unit.replace(
+        unit = _replace_once(
+            unit,
+            "/opt/conf-proc/asr_shim.py ",
+            "/opt/conf-proc/asr_shim_v2.py ",
+            label="unit_asr script",
+        )
+        unit = _replace_once(
+            unit,
             f"--model-sha256 {PARAKEET_SHA}\n",
             f"--model-sha256 {PARAKEET_SHA} --v2-profiles-config {speech_v2_config}\n",
-            1,
+            label="unit_asr flags",
         )
     if stage in PROD_STAGES:
         unit = unit.replace("[Service]\n", "[Service]\nEnvironment=PYTHONNOUSERSITE=1\n", 1)
@@ -374,7 +387,18 @@ def unit_asr(stage: str, *, speech_v2_config: str | None = None) -> str:
 def unit_gateway(stage: str, *, enable_audio_v2: bool = False) -> str:
     unit = UNIT_GATEWAY
     if enable_audio_v2:
-        unit = unit.replace("--status-proofs\n", "--status-proofs --enable-audio-v2\n", 1)
+        unit = _replace_once(
+            unit,
+            "/opt/conf-proc/ratls_gateway.py ",
+            "/opt/conf-proc/ratls_gateway_v2.py ",
+            label="unit_gateway script",
+        )
+        unit = _replace_once(
+            unit,
+            "--status-proofs\n",
+            "--status-proofs --enable-audio-v2\n",
+            label="unit_gateway flags",
+        )
     if stage not in PROD_STAGES:
         return unit
     unit = unit.replace("--collector-command /opt/conf-proc/run-collector.sh",
@@ -876,7 +900,7 @@ RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "ratls_collec
                          "spp_health_push.py", "health-push-contract.json",
                          "ratls_gateway.py", "ratls_status_proofs.py", "status-proofs-contract.json",
                          "status-collateral/", "roots/amd/", "strict_wav.py", "usage_tally.py", "verifier.py")
-SPEECH_V2_RUNTIME_SOURCE: Final = ("speech_v2_wire.py",)
+SPEECH_V2_RUNTIME_SOURCE: Final = ("speech_v2_wire.py", "asr_shim_v2.py")
 
 
 def _resolve_workspace_input(workspace: Path, rel_path: object) -> Path:
@@ -903,6 +927,35 @@ def _resolve_workspace_input(workspace: Path, rel_path: object) -> Path:
     return resolved
 
 
+def _assert_no_symlink_tree_path(tree: Path, rel_path: str) -> None:
+    current = tree
+    for part in Path(rel_path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise SystemExit(f"speech-v2 target path contains symlink component: {rel_path!r}")
+
+
+def compute_build_id(
+    head_rev: str,
+    stage: str,
+    speech_v2_meta: dict[str, object] | None = None,
+) -> str:
+    """Compute the deterministic /etc/spp/build-id digest."""
+    build_id_input = head_rev + "\0" + stage
+    if speech_v2_meta:
+        manifest_sha = speech_v2_meta.get("speech_v2_manifest_sha256")
+        if not isinstance(manifest_sha, str) or len(manifest_sha) != 64:
+            raise ValueError("speech_v2_meta missing speech_v2_manifest_sha256")
+        gw_patch = speech_v2_meta.get("speech_v2_gateway_patch")
+        if not isinstance(gw_patch, dict):
+            raise ValueError("speech_v2_meta missing speech_v2_gateway_patch")
+        gw_output_sha = gw_patch.get("output_sha256")
+        if not isinstance(gw_output_sha, str) or len(gw_output_sha) != 64:
+            raise ValueError("speech_v2_gateway_patch missing output_sha256")
+        build_id_input += "\0" + manifest_sha + "\0" + gw_output_sha
+    return hashlib.sha256(build_id_input.encode("ascii")).hexdigest()
+
+
 def verify_and_stage_speech_v2(
     tree: Path,
     manifest_path: Path,
@@ -910,11 +963,17 @@ def verify_and_stage_speech_v2(
     *,
     repo: Path = REPO,
 ) -> tuple[str, list[dict[str, object]], dict[str, object]]:
-    """Verify pinned speech-v2 artifacts and stage them into the read-only rootfs."""
+    """Verify pinned speech-v2 artifacts and stage them into the read-only rootfs.
+
+    Validates all manifest inputs, workspace files, repository cleanliness, and
+    the preimage-pinned gateway delta before writing any file into ``tree``.
+    """
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
+    import speech_v2_gateway_patch
     import speech_v2_wire
 
+    # Phase 1: Validate all inputs and derive the gateway patch before mutating tree.
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise SystemExit(f"speech-v2 manifest {manifest_path} is missing or a symlink")
     manifest_bytes = manifest_path.read_bytes()
@@ -966,75 +1025,29 @@ def verify_and_stage_speech_v2(
             raise SystemExit(f"speech-v2 {label} sha256 mismatch: expected {sha_hex}, got {actual_sha}")
         return fname, src, size_bytes, sha_hex
 
-    origins: list[dict[str, object]] = []
-
-    # 1. Opt-in speech v2 runtime python module
-    conf_proc_dir = tree / "opt/conf-proc"
-    conf_proc_dir.mkdir(parents=True, exist_ok=True)
-    before_v2_py = _inventory_files(tree)
-    copy_tracked_source(repo, conf_proc_dir, SPEECH_V2_RUNTIME_SOURCE)
-    for rel in SPEECH_V2_RUNTIME_SOURCE:
-        if not (conf_proc_dir / rel).is_file():
-            raise SystemExit(f"speech-v2 tracked runtime file missing after copy: {rel}")
-    origins.append(
-        {
-            "kind": "git",
-            "name": "conf-proc-speech-v2",
-            "version": require_clean_repo(repo)[:12],
-            "sha256": manifest_sha,
-            "revision": require_clean_repo(repo),
-            "files": sorted(_inventory_files(tree) - before_v2_py),
-        }
-    )
-
-    # 2. Worker executable, private ORT library, and notices in /opt/spp/speech-worker/
-    worker_dir = tree / "opt/spp/speech-worker"
-    worker_dir.mkdir(parents=True, exist_ok=True)
-    worker_dir.chmod(0o755)
-    before_worker = _inventory_files(tree)
     seen_worker_names: set[str] = set()
-
     w_name, w_src, w_size, w_sha = _verify_file_entry(worker.get("binary"), "worker.binary")
     o_name, o_src, o_size, o_sha = _verify_file_entry(worker.get("ort_library"), "worker.ort_library")
     if w_name.lower() == o_name.lower():
         raise SystemExit("speech-v2 worker binary and ORT library filename collision")
     seen_worker_names.update({w_name.lower(), o_name.lower()})
-    shutil.copyfile(w_src, worker_dir / w_name)
-    (worker_dir / w_name).chmod(0o555)
-    shutil.copyfile(o_src, worker_dir / o_name)
-    (worker_dir / o_name).chmod(0o444)
 
     notices = worker.get("notices")
     if not isinstance(notices, list) or not notices:
         raise SystemExit("speech-v2 worker.notices must be a non-empty list")
+    verified_notices: list[tuple[str, Path]] = []
     for idx, notice_entry in enumerate(notices):
         n_name, n_src, _n_size, _n_sha = _verify_file_entry(notice_entry, f"worker.notices[{idx}]")
         if n_name.lower() in seen_worker_names:
             raise SystemExit(f"speech-v2 worker filename collision: {n_name!r}")
         seen_worker_names.add(n_name.lower())
-        shutil.copyfile(n_src, worker_dir / n_name)
-        (worker_dir / n_name).chmod(0o444)
+        verified_notices.append((n_name, n_src))
 
-    origins.append(
-        {
-            "kind": "tree",
-            "name": "speech-v2-worker",
-            "version": worker_version,
-            "sha256": w_sha,
-            "revision": "",
-            "files": sorted(_inventory_files(tree) - before_worker),
-        }
-    )
-
-    # 3. Enabled speech v2 profiles in /opt/spp/models/speech-v2/<profile_id>/
     profiles_raw = doc.get("profiles")
     if not isinstance(profiles_raw, dict) or not profiles_raw:
         raise SystemExit("speech-v2 manifest profiles must be a non-empty object")
 
-    runtime_profiles: dict[str, object] = {}
-    models_root = tree / "opt/spp/models/speech-v2"
-    models_root.mkdir(parents=True, exist_ok=True)
-    models_root.chmod(0o755)
+    verified_profiles: list[tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]]] = []
     for profile_id, p_entry in sorted(profiles_raw.items()):
         if not speech_v2_wire.is_safe_plain_name(profile_id):
             raise SystemExit(f"speech-v2 invalid profile_id: {profile_id!r}")
@@ -1068,13 +1081,10 @@ def verify_and_stage_speech_v2(
         if not isinstance(members_raw, list) or len(members_raw) != 3:
             raise SystemExit(f"speech-v2 profile {profile_id!r} must declare exactly 3 members")
 
-        prof_dir = models_root / profile_id
-        prof_dir.mkdir(parents=True, exist_ok=True)
-        prof_dir.chmod(0o755)
-        before_prof = _inventory_files(tree)
         seen_roles: set[str] = set()
         seen_names: set[str] = set()
         runtime_members: list[dict[str, object]] = []
+        member_copies: list[tuple[str, Path]] = []
         for idx, member_entry in enumerate(members_raw):
             if not isinstance(member_entry, dict):
                 raise SystemExit(f"speech-v2 profile {profile_id!r} member[{idx}] invalid")
@@ -1088,8 +1098,7 @@ def verify_and_stage_speech_v2(
                 raise SystemExit(f"speech-v2 profile {profile_id!r} duplicate filename {m_name!r}")
             seen_roles.add(role)
             seen_names.add(m_name.lower())
-            shutil.copyfile(m_src, prof_dir / m_name)
-            (prof_dir / m_name).chmod(0o444)
+            member_copies.append((m_name, m_src))
             runtime_members.append(
                 {
                     "role": role,
@@ -1106,22 +1115,7 @@ def verify_and_stage_speech_v2(
         )
         if notice_name.lower() in seen_names:
             raise SystemExit(f"speech-v2 profile {profile_id!r} notice filename collision")
-        shutil.copyfile(notice_src, prof_dir / notice_name)
-        (prof_dir / notice_name).chmod(0o444)
 
-        prof_digest = spp_disk.sha256_bytes(
-            json.dumps(runtime_members, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        )
-        origins.append(
-            {
-                "kind": "model",
-                "name": f"speech-v2-{profile_id}",
-                "version": "1",
-                "sha256": prof_digest,
-                "revision": prof_digest,
-                "files": sorted(_inventory_files(tree) - before_prof),
-            }
-        )
         runtime_prof: dict[str, object] = {
             "enabled": True,
             "adapter": adapter,
@@ -1135,6 +1129,109 @@ def verify_and_stage_speech_v2(
             runtime_prof["expected_vocab_size"] = expected_vocab_size
         if expected_subsampling_factor is not None:
             runtime_prof["expected_subsampling_factor"] = expected_subsampling_factor
+        verified_profiles.append(
+            (profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members)
+        )
+
+    for rel_dir in ("opt/conf-proc", "opt/spp/speech-worker", "opt/spp/models/speech-v2", "etc/spp"):
+        _assert_no_symlink_tree_path(tree, rel_dir)
+
+    head_rev = require_clean_repo(repo)
+    try:
+        patched_gw_bytes, gw_patch_record = speech_v2_gateway_patch.prepare_gateway_v2(tree, repo)
+    except ValueError as exc:
+        raise SystemExit(
+            f"speech-v2 gateway patch failed (review and rebase appliance/speech_v2_gateway_patch.py): {exc}"
+        ) from exc
+
+    # Phase 2: All inputs verified; stage files into tree.
+    origins: list[dict[str, object]] = []
+
+    # 1. Opt-in speech v2 runtime python modules (speech_v2_wire.py, asr_shim_v2.py)
+    conf_proc_dir = tree / "opt/conf-proc"
+    conf_proc_dir.mkdir(parents=True, exist_ok=True)
+    before_v2_py = _inventory_files(tree)
+    copy_tracked_source(repo, conf_proc_dir, SPEECH_V2_RUNTIME_SOURCE)
+    for rel in SPEECH_V2_RUNTIME_SOURCE:
+        if not (conf_proc_dir / rel).is_file():
+            raise SystemExit(f"speech-v2 tracked runtime file missing after copy: {rel}")
+    origins.append(
+        {
+            "kind": "git",
+            "name": "conf-proc-speech-v2",
+            "version": head_rev[:12],
+            "sha256": manifest_sha,
+            "revision": head_rev,
+            "files": sorted(_inventory_files(tree) - before_v2_py),
+        }
+    )
+
+    # 1b. Preimage-checked derived speech v2 gateway entrypoint (/opt/conf-proc/ratls_gateway_v2.py)
+    before_gw_v2 = _inventory_files(tree)
+    speech_v2_gateway_patch.write_gateway_v2(tree, patched_gw_bytes)
+    origins.append(
+        {
+            "kind": "recipe",
+            "name": "speech-v2-gateway-patch",
+            "version": "1",
+            "sha256": gw_patch_record["output_sha256"],
+            "input_sha256": gw_patch_record["input_sha256"],
+            "revision": head_rev,
+            "files": sorted(_inventory_files(tree) - before_gw_v2),
+        }
+    )
+
+    # 2. Worker executable, private ORT library, and notices in /opt/spp/speech-worker/
+    worker_dir = tree / "opt/spp/speech-worker"
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    worker_dir.chmod(0o755)
+    before_worker = _inventory_files(tree)
+    shutil.copyfile(w_src, worker_dir / w_name)
+    (worker_dir / w_name).chmod(0o555)
+    shutil.copyfile(o_src, worker_dir / o_name)
+    (worker_dir / o_name).chmod(0o444)
+    for n_name, n_src in verified_notices:
+        shutil.copyfile(n_src, worker_dir / n_name)
+        (worker_dir / n_name).chmod(0o444)
+    origins.append(
+        {
+            "kind": "tree",
+            "name": "speech-v2-worker",
+            "version": worker_version,
+            "sha256": w_sha,
+            "revision": "",
+            "files": sorted(_inventory_files(tree) - before_worker),
+        }
+    )
+
+    # 3. Enabled speech v2 profiles in /opt/spp/models/speech-v2/<profile_id>/
+    runtime_profiles: dict[str, object] = {}
+    models_root = tree / "opt/spp/models/speech-v2"
+    models_root.mkdir(parents=True, exist_ok=True)
+    models_root.chmod(0o755)
+    for profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members in verified_profiles:
+        prof_dir = models_root / profile_id
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        prof_dir.chmod(0o755)
+        before_prof = _inventory_files(tree)
+        for m_name, m_src in member_copies:
+            shutil.copyfile(m_src, prof_dir / m_name)
+            (prof_dir / m_name).chmod(0o444)
+        shutil.copyfile(notice_src, prof_dir / notice_name)
+        (prof_dir / notice_name).chmod(0o444)
+        prof_digest = spp_disk.sha256_bytes(
+            json.dumps(runtime_members, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        origins.append(
+            {
+                "kind": "model",
+                "name": f"speech-v2-{profile_id}",
+                "version": "1",
+                "sha256": prof_digest,
+                "revision": prof_digest,
+                "files": sorted(_inventory_files(tree) - before_prof),
+            }
+        )
         runtime_profiles[profile_id] = runtime_prof
 
     # 4. Runtime config file in /etc/spp/speech-v2-profiles.json
@@ -1173,6 +1270,7 @@ def verify_and_stage_speech_v2(
     meta = {
         "speech_v2_manifest_sha256": manifest_sha,
         "speech_v2_profiles": sorted(runtime_profiles.keys()),
+        "speech_v2_gateway_patch": gw_patch_record,
     }
     return cfg_rel, origins, meta
 
@@ -1666,10 +1764,7 @@ def assemble_rootfs_prod(
     health_tmpfiles.write_text("d /run/spp-health 0750 spp-gateway spp-health -\n")
     build_id = tree / "etc/spp/build-id"
     build_id.parent.mkdir(parents=True, exist_ok=True)
-    build_id_input = require_clean_repo(REPO) + "\0" + stage
-    if speech_v2_meta:
-        build_id_input += "\0" + str(speech_v2_meta["speech_v2_manifest_sha256"])
-    build_id.write_text(hashlib.sha256(build_id_input.encode("ascii")).hexdigest() + "\n")
+    build_id.write_text(compute_build_id(require_clean_repo(REPO), stage, speech_v2_meta) + "\n")
     smoke_imports(tree, speech_v2_config=speech_v2_cfg_path)
 
     # Ensure all files currently in tree are accounted for
@@ -1755,26 +1850,27 @@ ExecStart=/usr/bin/chmod 0660 /dev/tpmrm0
             temp.replace(path)
 
 
-def smoke_imports(tree: Path, *, speech_v2_config: str | None = None) -> None:
-    """Each interpreter in the image imports what its unit runs, executed inside the image tree
-    with that unit's environment and no network. A missing library or module fails the build
-    here rather than restart-looping on the H100."""
-    base = ["bwrap", "--ro-bind", str(tree), "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
-            "--tmpfs", "/tmp", "--unshare-net", "--die-with-parent", "--chdir", "/run", "--", "/usr/bin/env", "-i",
-            "PATH=/usr/bin:/bin", "HOME=/run", "TMPDIR=/tmp", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1",
-            "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1"]
+def _smoke_import_checks(speech_v2_config: str | None = None) -> list[tuple[str, list[str]]]:
     asr_check = "import _decimal, lhotse, nemo.collections.asr, asr_shim"
+    gw_check = (
+        "import OpenSSL, cryptography, ratls_gateway, ratls_status_proofs; "
+        "ratls_status_proofs.Collateral()"
+    )
     if speech_v2_config is not None:
-        asr_check += (
-            f"; import speech_v2_wire; speech_v2_wire.load_v2_profiles_config({speech_v2_config!r})"
+        asr_check = (
+            "import _decimal, lhotse, nemo.collections.asr, asr_shim, asr_shim_v2, speech_v2_wire; "
+            f"speech_v2_wire.load_v2_profiles_config({speech_v2_config!r})"
         )
-    checks = [
+        gw_check = (
+            "import OpenSSL, cryptography, ratls_gateway, ratls_gateway_v2, ratls_status_proofs; "
+            "ratls_status_proofs.Collateral()"
+        )
+    return [
         ("asr", ["PYTHONPATH=/opt/asr-site-packages:/opt/conf-proc", "LD_LIBRARY_PATH=/opt/asr-libs",
                  "/opt/asr-root/usr/bin/python3.10", "-c",
                  asr_check]),
         ("gateway", ["PYTHONPATH=/opt/conf-proc:/opt/spp/pydeps", "/usr/bin/python3", "-c",
-                     "import OpenSSL, cryptography, ratls_gateway, ratls_status_proofs; "
-                     "ratls_status_proofs.Collateral()"]),
+                     gw_check]),
         ("collector", ["PYTHONPATH=/opt/spp/collector-site", "SPP_NVIDIA_VERIFIER_SRC=/opt/spp/collector-site",
                        "/usr/bin/python3", "-c",
                        "import sys; sys.path.insert(0, '/opt/conf-proc'); import ratls_collector as c; "
@@ -1784,7 +1880,17 @@ def smoke_imports(tree: Path, *, speech_v2_config: str | None = None) -> None:
                     "TORCHINDUCTOR_CACHE_DIR=/run/inductor", "TRITON_CACHE_DIR=/run/triton",
                     "OUTLINES_CACHE_DIR=/run/outlines", "/usr/bin/python3", "-c", "import sglang.launch_server"]),
     ]
-    for name, argv in checks:
+
+
+def smoke_imports(tree: Path, *, speech_v2_config: str | None = None) -> None:
+    """Each interpreter in the image imports what its unit runs, executed inside the image tree
+    with that unit's environment and no network. A missing library or module fails the build
+    here rather than restart-looping on the H100."""
+    base = ["bwrap", "--ro-bind", str(tree), "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
+            "--tmpfs", "/tmp", "--unshare-net", "--die-with-parent", "--chdir", "/run", "--", "/usr/bin/env", "-i",
+            "PATH=/usr/bin:/bin", "HOME=/run", "TMPDIR=/tmp", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1",
+            "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1"]
+    for name, argv in _smoke_import_checks(speech_v2_config=speech_v2_config):
         result = subprocess.run(base + argv, capture_output=True, text=True, timeout=900)
         if result.returncode != 0:
             raise SystemExit(f"{name} imports fail inside the image:\n{result.stderr[-2000:]}")

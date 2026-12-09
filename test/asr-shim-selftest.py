@@ -168,7 +168,7 @@ class WireParserImportHygieneTest(unittest.TestCase):
     def test_wire_parsers_import_no_decoder_library(self) -> None:
         import ast
 
-        for filename in ("asr_shim.py", "strict_wav.py", "speech_v2_wire.py"):
+        for filename in ("asr_shim.py", "asr_shim_v2.py", "strict_wav.py", "speech_v2_wire.py"):
             tree = ast.parse((ROOT / filename).read_text(), filename=filename)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

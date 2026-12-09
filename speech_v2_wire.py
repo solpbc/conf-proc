@@ -4,7 +4,7 @@
 """Versioned speech v2 wire parser and isolated SPCH v1 worker pool.
 
 Pure Python 3.10+ stdlib plus ``strict_wav``. Contains zero audio-decoder,
-ML-runtime, or web-framework imports. Loaded lazily by ``asr_shim.py`` only
+ML-runtime, or web-framework imports. Loaded by ``asr_shim_v2.py`` only
 when speech v2 profiles are explicitly configured.
 """
 
