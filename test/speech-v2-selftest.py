@@ -236,12 +236,67 @@ def main():
         write_frame(stdout, KIND_ERROR, {"code": "not_ready", "retryable": False, "message": "not open"})
         return 1
 
+    # Strictly mirror Rust OpenRequest (#[serde(deny_unknown_fields)] + skip_serializing_if = Option::is_none).
+    req_keys = {
+        "protocol_version",
+        "helper_protocol",
+        "profile_id",
+        "adapter",
+        "generation_dir",
+        "members",
+        "num_threads",
+        "sample_rate",
+        "max_window_samples",
+    }
+    opt_keys = {"generation_id", "expected_vocab_size", "expected_subsampling_factor"}
+    hdr_keys = set(hdr.keys())
+    if not req_keys.issubset(hdr_keys) or not hdr_keys.issubset(req_keys | opt_keys):
+        write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "open keys invalid"})
+        return 1
+    for opt in opt_keys:
+        if opt in hdr and hdr[opt] is None:
+            write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "null optional key"})
+            return 1
+    adapter = hdr["adapter"]
+    roles = [m["role"] for m in hdr["members"]]
+    if len(roles) != len(set(roles)):
+        write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "duplicate open role"})
+        return 1
+    role_set = set(roles)
+    if adapter == "sherpa-nemo-ctc-v1":
+        if role_set != {"graph", "external_weights", "tokens"}:
+            write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "bad ctc roles"})
+            return 1
+    elif adapter in ("sherpa-nemo-transducer-v1", "sherpa-zipformer-transducer-v1"):
+        req_t = {"encoder_graph", "decoder_graph", "joiner_graph", "tokens"}
+        if not req_t.issubset(role_set) or not role_set.issubset(req_t | {"external_weights"}):
+            write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "bad transducer roles"})
+            return 1
+    else:
+        write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "bad adapter"})
+        return 1
+
     profile_id = hdr["profile_id"]
+    prof_ctrl = dict(ctrl)
+    prof_ctrl.update(ctrl.get("profiles", {}).get(profile_id, {}))
+    open_mode = prof_ctrl.get("mode", "normal")
+    if open_mode == "hang_open":
+        time.sleep(30)
+        return 0
+    if open_mode == "reject_open":
+        write_frame(stdout, KIND_ERROR, {"code": "bad_request", "retryable": False, "message": "rejected open"})
+        return 1
+
+    member_digests = list(hdr["members"])
+    if open_mode == "dup_member_digests":
+        member_digests.append(dict(hdr["members"][0]))
+    helper_protocol = "speech-worker-v2" if open_mode == "bad_helper_protocol" else "speech-worker-v1"
+
     ready = {
         "protocol_version": 1,
-        "helper_protocol": "speech-worker-v1",
+        "helper_protocol": helper_protocol,
         "profile_id": profile_id,
-        "adapter": hdr["adapter"],
+        "adapter": adapter,
         "worker_version": "1.0.0-test",
         "worker_sha256": worker_sha,
         "sherpa_version": "2.0.3",
@@ -253,7 +308,7 @@ def main():
         "sample_rate": hdr["sample_rate"],
         "max_window_samples": hdr["max_window_samples"],
         "max_output_bytes": 4 * 1024 * 1024,
-        "member_digests": hdr["members"],
+        "member_digests": member_digests,
         "pid": os.getpid(),
     }
     write_frame(stdout, KIND_READY, ready)
@@ -264,7 +319,9 @@ def main():
 
     while True:
         ctrl = json.loads(open(ctrl_path, "r", encoding="utf-8").read())
-        mode = ctrl.get("mode", "normal")
+        prof_ctrl = dict(ctrl)
+        prof_ctrl.update(ctrl.get("profiles", {}).get(profile_id, {}))
+        mode = prof_ctrl.get("mode", "normal")
         if mode == "hang_stdin_after_open":
             time.sleep(30)
             return 0
@@ -281,8 +338,10 @@ def main():
             return 1
 
         ctrl = json.loads(open(ctrl_path, "r", encoding="utf-8").read())
-        mode = ctrl.get("mode", "normal")
-        delay_s = float(ctrl.get("delay_s", 0.0))
+        prof_ctrl = dict(ctrl)
+        prof_ctrl.update(ctrl.get("profiles", {}).get(profile_id, {}))
+        mode = prof_ctrl.get("mode", "normal")
+        delay_s = float(prof_ctrl.get("delay_s", 0.0))
         if delay_s > 0:
             time.sleep(delay_s)
 
@@ -291,6 +350,17 @@ def main():
             return 0
         if mode == "crash_decode":
             sys.exit(9)
+        if mode == "bad_smoke_payload":
+            bad_payload = {"precision": "word_interval", "text": "broken", "fragments": []}
+            resp_hdr = {
+                "request_id": hdr["request_id"],
+                "profile_id": hdr["profile_id"],
+                "audio_sha256": hashlib.sha256(body).hexdigest(),
+                "samples_len": hdr["samples_len"],
+                "elapsed_ms": 1,
+            }
+            write_frame(stdout, KIND_DECODE_RESP, resp_hdr, json.dumps(bad_payload).encode("utf-8"))
+            continue
         if mode == "bad_resp_header_sha":
             bad_hdr = {
                 "request_id": hdr["request_id"],
@@ -947,6 +1017,7 @@ def start_inprocess_gateway(
     audio_port: int,
     *,
     enable_audio_v2: bool | None = None,
+    audio_v2_max_window_ms: int | None = None,
     authorizer: FakeAuthorizer | None = None,
 ):
     collector = gw_mod.CommandCollector(
@@ -959,6 +1030,8 @@ def start_inprocess_gateway(
     }
     if enable_audio_v2 is not None:
         kwargs["enable_audio_v2"] = enable_audio_v2
+    if audio_v2_max_window_ms is not None:
+        kwargs["audio_v2_max_window_ms"] = audio_v2_max_window_ms
     server = gw_mod.GatewayServer(
         ("127.0.0.1", 0),
         collector,
@@ -1048,14 +1121,18 @@ class Python310AndHygieneTest(unittest.TestCase):
 
         # Baseline files stay free of v2 constants.
         self.assertNotIn("MAX_AUDIO_V2_BODY_BYTES", gw_base_consts)
+        self.assertNotIn("MAX_AUDIO_V2_WINDOW_MS", gw_base_consts)
         self.assertNotIn("MAX_AUDIO_V2_FALLBACK_MS", gw_base_consts)
         self.assertNotIn("MAX_V2_REQUEST_BYTES", shim_base_consts)
 
-        # Opt-in derived gateway, subclass shim, and wire module stay in lockstep.
+        # Opt-in derived gateway, subclass shim, wire module, and fixture stay in lockstep.
         self.assertEqual(gw_v2_consts["MAX_AUDIO_V2_BODY_BYTES"], shim_v2_consts["MAX_V2_REQUEST_BYTES"])
         self.assertEqual(shim_v2_consts["MAX_V2_REQUEST_BYTES"], wire_consts["MAX_V2_REQUEST_BYTES"])
-        self.assertEqual(gw_v2_consts["MAX_AUDIO_V2_FALLBACK_MS"], wire_consts["MAX_V2_WINDOW_MS"])
-        self.assertEqual(wire_consts["MAX_V2_WINDOW_MS"], 15000)
+        self.assertEqual(gw_v2_consts["MAX_AUDIO_V2_WINDOW_MS"], wire_consts["MAX_V2_WINDOW_MS"])
+        self.assertEqual(wire_consts["MAX_V2_WINDOW_MS"], 30000)
+        self.assertEqual(gw_v2_consts["MAX_AUDIO_V2_FALLBACK_MS"], 15000)
+        self.assertEqual(GOLDEN_FIXTURE["route"]["max_window_ms"], wire_consts["MAX_V2_WINDOW_MS"])
+        self.assertEqual(GOLDEN_FIXTURE["pinned_profile"]["max_window_samples"], 240000)
 
 
 class DefaultProdParityAndFour404SurfacesTest(unittest.TestCase):
@@ -1098,6 +1175,9 @@ class DefaultProdParityAndFour404SurfacesTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as gw_ctx:
             ratls_gateway.build_parser().parse_args(["--enable-audio-v2"])
         self.assertNotEqual(gw_ctx.exception.code, 0)
+        with self.assertRaises(SystemExit) as gw_ms_ctx:
+            ratls_gateway.build_parser().parse_args(["--audio-v2-max-window-ms", "15000"])
+        self.assertNotEqual(gw_ms_ctx.exception.code, 0)
         with self.assertRaises(SystemExit) as asr_ctx:
             asr_shim.build_parser().parse_args(
                 ["--model-path", "x.nemo", "--model-sha256", "a" * 64, "--v2-profiles-config", "/etc/spp/v2.json"]
@@ -1738,11 +1818,12 @@ class RealRelayAndAllowanceTest(unittest.TestCase):
                 for bt in bg_threads:
                     bt.join(timeout=10.0)
 
-                # 5. V2 timeout (504) -> bounded at 15,000 ms (NEVER 330,000 ms!)
+                # 5. V2 timeout (504) on 1.0 s clip -> shim emits actual validated PCM ms (1,000 ms)
                 self.env.set_control(mode="hang_decode")
-                st, _, _resp = send_tls_post(conn, "/v2/audio/transcriptions", sil_body)
+                st, hdrs_504, _resp = send_tls_post(conn, "/v2/audio/transcriptions", sil_body)
                 self.assertEqual(st, 504)
-                expected_units += allowance_mod.audio_units(15_000, auth.policy)
+                self.assertNotIn("x-sol-audio-milliseconds", hdrs_504)
+                expected_units += allowance_mod.audio_units(1000, auth.policy)
                 self.assertEqual(allowance_used(gw), expected_units)
 
                 # 6. Upstream shim 503 while respawning through real gateway relay -> 0 allowance units!
@@ -2371,6 +2452,1098 @@ class OptInApplianceRecipeTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "sha256 mismatch"):
                 spp_appliance.verify_and_stage_speech_v2(tree_g5, bad_sha_path, ws, repo=repo_g5)
             self._assert_no_v2_files_staged(tree_g5)
+
+
+def _make_profile_files(base_dir: Path, specs: list[tuple[str, str, bytes]]) -> list[dict]:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    members = []
+    for role, fname, data in specs:
+        p = base_dir / fname
+        p.write_bytes(data)
+        members.append(
+            {
+                "role": role,
+                "filename": fname,
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    return members
+
+
+def build_multi_profile_manifest(
+    root: Path,
+    ws: Path,
+    *,
+    include_thai: bool = True,
+    include_mandarin: bool = True,
+    mandarin_max_window_samples: int = 480000,
+    thai_inline: bool = False,
+    mandarin_inline: bool = False,
+) -> tuple[Path, dict]:
+    """Create a valid multi-profile manifest (Indic 15s + Thai 30s + Mandarin 30s)."""
+    ws.mkdir(parents=True, exist_ok=True)
+    inputs = {
+        "w/solstone-speech-worker": b"\x7fELFworker",
+        "w/libonnxruntime.so.1.31.0": b"\x7fELFort",
+        "w/LICENSE": b"AGPL",
+        "w/ORT-LICENSE": b"MIT",
+        "te/te.int8.onnx": b"te-graph",
+        "te/indic-conformer-600m.int8.weights": b"te-weights",
+        "te/tokens.txt": b"0 <blk>\n",
+        "te/NOTICE.txt": b"Indic notice",
+        "th/encoder.int8.onnx": b"th-encoder",
+        "th/encoder.int8.weights": b"th-weights",
+        "th/decoder.onnx": b"th-decoder",
+        "th/joiner.onnx": b"th-joiner",
+        "th/tokens.txt": b"0 <blk>\n",
+        "th/NOTICE.txt": b"Pathumma notice",
+        "zh/encoder.int8.onnx": b"zh-encoder",
+        "zh/encoder.int8.weights": b"zh-weights",
+        "zh/decoder.onnx": b"zh-decoder",
+        "zh/joiner.int8.onnx": b"zh-joiner",
+        "zh/tokens.txt": b"0 <blk>\n",
+        "zh/NOTICE.txt": b"X-ASR notice",
+    }
+    meta_map: dict[str, dict] = {}
+    for rel, data in inputs.items():
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        meta_map[rel] = {
+            "filename": p.name,
+            "path": rel,
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    profiles: dict[str, dict] = {
+        "indic-600m-ext2-r1-te": {
+            "enabled": True,
+            "adapter": "sherpa-nemo-ctc-v1",
+            "precision": "token_onset",
+            "sample_rate": 16000,
+            "max_window_samples": 240000,
+            "expected_vocab_size": 5633,
+            "expected_subsampling_factor": 8,
+            "members": [
+                {"role": "graph", **meta_map["te/te.int8.onnx"]},
+                {"role": "external_weights", **meta_map["te/indic-conformer-600m.int8.weights"]},
+                {"role": "tokens", **meta_map["te/tokens.txt"]},
+            ],
+            "notice": meta_map["te/NOTICE.txt"],
+        }
+    }
+    if include_thai:
+        th_members = [
+            {"role": "encoder_graph", **meta_map["th/encoder.int8.onnx"]},
+            {"role": "decoder_graph", **meta_map["th/decoder.onnx"]},
+            {"role": "joiner_graph", **meta_map["th/joiner.onnx"]},
+            {"role": "tokens", **meta_map["th/tokens.txt"]},
+        ]
+        if not thai_inline:
+            th_members.insert(1, {"role": "external_weights", **meta_map["th/encoder.int8.weights"]})
+        profiles["pathumma-0.6b-ext2-r1-th"] = {
+            "enabled": True,
+            "adapter": "sherpa-nemo-transducer-v1",
+            "precision": "token_onset",
+            "sample_rate": 16000,
+            "max_window_samples": 480000,
+            "expected_vocab_size": 2048,
+            "expected_subsampling_factor": 8,
+            "members": th_members,
+            "notice": meta_map["th/NOTICE.txt"],
+        }
+    if include_mandarin:
+        zh_members = [
+            {"role": "encoder_graph", **meta_map["zh/encoder.int8.onnx"]},
+            {"role": "decoder_graph", **meta_map["zh/decoder.onnx"]},
+            {"role": "joiner_graph", **meta_map["zh/joiner.int8.onnx"]},
+            {"role": "tokens", **meta_map["zh/tokens.txt"]},
+        ]
+        if not mandarin_inline:
+            zh_members.insert(1, {"role": "external_weights", **meta_map["zh/encoder.int8.weights"]})
+        profiles["x-asr-zh-en-ext2-r1-zh-hans"] = {
+            "enabled": True,
+            "adapter": "sherpa-zipformer-transducer-v1",
+            "precision": "token_onset",
+            "sample_rate": 16000,
+            "max_window_samples": mandarin_max_window_samples,
+            "expected_vocab_size": 5000,
+            "members": zh_members,
+            "notice": meta_map["zh/NOTICE.txt"],
+        }
+
+    manifest_obj = {
+        "schema": "sol-spp-speech-v2-manifest/v1",
+        "runtime": {"pool_size": 1, "num_threads": 4, "max_queue": 4},
+        "worker": {
+            "version": "2.0.0",
+            "binary": meta_map["w/solstone-speech-worker"],
+            "ort_library": meta_map["w/libonnxruntime.so.1.31.0"],
+            "notices": [meta_map["w/LICENSE"], meta_map["w/ORT-LICENSE"]],
+        },
+        "profiles": profiles,
+    }
+    manifest_path = root / "multi-manifest.json"
+    manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
+    return manifest_path, manifest_obj
+
+
+class FakeMultiProfileV2Environment:
+    """Isolated multi-profile SPCH v1 environment (Indic 15s + Thai 30s + Mandarin 30s)."""
+
+    def __init__(
+        self,
+        *,
+        max_queue: int = 2,
+        request_timeout_s: float = 2.0,
+        startup_timeout_s: float = 3.0,
+        include_thai: bool = True,
+        include_mandarin: bool = True,
+        mandarin_max_window_samples: int = 480000,
+        thai_inline: bool = False,
+        mandarin_inline: bool = False,
+    ) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir="/var/tmp", prefix="speech-v2-multi-")
+        self.root = Path(self._tmp.name)
+        self.worker_dir = self.root / "worker"
+        self.worker_dir.mkdir(parents=True)
+
+        self.worker_bin = self.worker_dir / "solstone-speech-worker"
+        self.worker_bin.write_text(f"#!{sys.executable}\n{FAKE_WORKER_BODY}", encoding="utf-8")
+        self.worker_bin.chmod(0o755)
+        self.ort_lib = self.worker_dir / "libonnxruntime.so.1.31.0"
+        self.ort_lib.write_bytes(b"\x7fELFfake-ort-1.31.0")
+        self.ort_lib.chmod(0o644)
+
+        self.control_path = self.worker_dir / "control.json"
+        self.pid_log_path = self.worker_dir / "worker_pids.log"
+        tone_f32_sha = hashlib.sha256(speech_v2_wire.pcm16le_to_f32le(golden_tone_pcm())).hexdigest()
+        silence_f32_sha = hashlib.sha256(speech_v2_wire.pcm16le_to_f32le(golden_silence_pcm())).hexdigest()
+        self._base_ctrl: dict[str, object] = {
+            "mode": "normal",
+            "delay_s": 0.0,
+            "profiles": {},
+            "ort_filename": self.ort_lib.name,
+            "tone_f32_sha256": tone_f32_sha,
+            "silence_f32_sha256": silence_f32_sha,
+            "golden_payload": {
+                "precision": GOLDEN_TELUGU_EXCHANGE["response"]["json"]["precision"],
+                "text": GOLDEN_TELUGU_EXCHANGE["response"]["json"]["text"],
+                "fragments": GOLDEN_TELUGU_EXCHANGE["response"]["json"]["fragments"],
+            },
+        }
+        self.set_control()
+
+        profiles: dict[str, dict] = {}
+        te_dir = self.root / "models" / "indic-600m-ext2-r1-te"
+        profiles["indic-600m-ext2-r1-te"] = {
+            "enabled": True,
+            "adapter": "sherpa-nemo-ctc-v1",
+            "precision": "token_onset",
+            "generation_dir": str(te_dir),
+            "sample_rate": 16000,
+            "max_window_samples": 240000,
+            "expected_vocab_size": 5633,
+            "expected_subsampling_factor": 8,
+            "members": _make_profile_files(
+                te_dir,
+                [
+                    ("graph", "te.int8.onnx", b"fake-te-graph"),
+                    ("external_weights", "indic-conformer-600m.int8.weights", b"fake-te-weights"),
+                    ("tokens", "tokens.txt", b"0 <blk>\n"),
+                ],
+            ),
+        }
+        if include_thai:
+            th_dir = self.root / "models" / "pathumma-0.6b-ext2-r1-th"
+            th_specs = [
+                ("encoder_graph", "encoder.int8.onnx", b"fake-th-enc"),
+                ("decoder_graph", "decoder.onnx", b"fake-th-dec"),
+                ("joiner_graph", "joiner.onnx", b"fake-th-join"),
+                ("tokens", "tokens.txt", b"0 <blk>\n"),
+            ]
+            if not thai_inline:
+                th_specs.insert(1, ("external_weights", "encoder.int8.weights", b"fake-th-weights"))
+            profiles["pathumma-0.6b-ext2-r1-th"] = {
+                "enabled": True,
+                "adapter": "sherpa-nemo-transducer-v1",
+                "precision": "token_onset",
+                "generation_dir": str(th_dir),
+                "sample_rate": 16000,
+                "max_window_samples": 480000,
+                "expected_vocab_size": 2048,
+                "expected_subsampling_factor": 8,
+                "members": _make_profile_files(th_dir, th_specs),
+            }
+        if include_mandarin:
+            zh_dir = self.root / "models" / "x-asr-zh-en-ext2-r1-zh-hans"
+            zh_specs = [
+                ("encoder_graph", "encoder.int8.onnx", b"fake-zh-enc"),
+                ("decoder_graph", "decoder.onnx", b"fake-zh-dec"),
+                ("joiner_graph", "joiner.int8.onnx", b"fake-zh-join"),
+                ("tokens", "tokens.txt", b"0 <blk>\n"),
+            ]
+            if not mandarin_inline:
+                zh_specs.insert(1, ("external_weights", "encoder.int8.weights", b"fake-zh-weights"))
+            profiles["x-asr-zh-en-ext2-r1-zh-hans"] = {
+                "enabled": True,
+                "adapter": "sherpa-zipformer-transducer-v1",
+                "precision": "token_onset",
+                "generation_dir": str(zh_dir),
+                "sample_rate": 16000,
+                "max_window_samples": mandarin_max_window_samples,
+                "expected_vocab_size": 5000,
+                "members": _make_profile_files(zh_dir, zh_specs),
+            }
+
+        self.config_path = self.root / "speech-v2-profiles.json"
+        self.cfg_dict = {
+            "worker_executable": str(self.worker_bin),
+            "worker_sha256": hashlib.sha256(self.worker_bin.read_bytes()).hexdigest(),
+            "worker_size_bytes": self.worker_bin.stat().st_size,
+            "ort_library": str(self.ort_lib),
+            "ort_sha256": hashlib.sha256(self.ort_lib.read_bytes()).hexdigest(),
+            "ort_size_bytes": self.ort_lib.stat().st_size,
+            "pool_size": 1,
+            "num_threads": 2,
+            "max_queue": max_queue,
+            "startup_timeout_s": startup_timeout_s,
+            "request_timeout_s": request_timeout_s,
+            "shutdown_timeout_s": 2.0,
+            "profiles": profiles,
+        }
+        self.config_path.write_text(json.dumps(self.cfg_dict), encoding="utf-8")
+
+    def set_control(self, **updates) -> None:
+        doc = dict(self._base_ctrl)
+        doc.update(updates)
+        self.control_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def recorded_worker_pids(self) -> list[int]:
+        if not self.pid_log_path.is_file():
+            return []
+        return [int(line) for line in self.pid_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def cleanup(self) -> None:
+        self._tmp.cleanup()
+
+
+class TransducerSchemaAndMultiProfileTest(unittest.TestCase):
+    """Per-adapter schema validation, strict SPCH contract, 30s deadlock safety, and multi-profile isolation."""
+
+    _stage_tmp: tempfile.TemporaryDirectory
+    _staged_shim_v2 = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._stage_tmp = tempfile.TemporaryDirectory(dir="/var/tmp", prefix="speech-v2-multi-stage-")
+        tree, *_ = stage_opt_in_tree(Path(cls._stage_tmp.name))
+        cls._staged_shim_v2 = load_module_from_path(
+            "staged_asr_shim_v2_multi", tree / "opt/conf-proc/asr_shim_v2.py"
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._stage_tmp.cleanup()
+
+    def test_per_adapter_config_and_manifest_validation_positive_and_negative_twins(self) -> None:
+        # 1. Positive: 4-member inline AND 5-member external-data transducers + 3-member CTC
+        for inline in (False, True):
+            env = FakeMultiProfileV2Environment(thai_inline=inline, mandarin_inline=inline)
+            try:
+                cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+                self.assertEqual(
+                    sorted(cfg.profiles.keys()),
+                    ["indic-600m-ext2-r1-te", "pathumma-0.6b-ext2-r1-th", "x-asr-zh-en-ext2-r1-zh-hans"],
+                )
+                self.assertIsNone(cfg.profiles["x-asr-zh-en-ext2-r1-zh-hans"].expected_subsampling_factor)
+                self.assertEqual(len(cfg.profiles["pathumma-0.6b-ext2-r1-th"].members), 4 if inline else 5)
+                self.assertEqual(len(cfg.profiles["x-asr-zh-en-ext2-r1-zh-hans"].members), 4 if inline else 5)
+            finally:
+                env.cleanup()
+
+        # 2. Negative twins on BOTH load_v2_profiles_config (ValueError) and verify_and_stage_speech_v2 (SystemExit)
+        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="speech-v2-schema-neg-") as tmpdir:
+            root = Path(tmpdir)
+            ws = root / "ws"
+            base_manifest_path, base_manifest = build_multi_profile_manifest(root, ws)
+            extra_file = ws / "extra.bin"
+            extra_file.write_bytes(b"extra-member-bytes")
+            extra_meta = {
+                "filename": "extra.bin",
+                "path": "extra.bin",
+                "size_bytes": len(b"extra-member-bytes"),
+                "sha256": hashlib.sha256(b"extra-member-bytes").hexdigest(),
+            }
+            upper_tok = ws / "zh/Tokens.txt"
+            upper_tok.write_bytes(b"0 <blk>\n")
+            upper_tok_meta = {
+                "filename": "Tokens.txt",
+                "path": "zh/Tokens.txt",
+                "size_bytes": len(b"0 <blk>\n"),
+                "sha256": hashlib.sha256(b"0 <blk>\n").hexdigest(),
+            }
+
+            def _mutate_manifest(mutator, name: str) -> None:
+                doc = json.loads(json.dumps(base_manifest))
+                mutator(doc)
+                mpath = root / f"{name}.json"
+                mpath.write_text(json.dumps(doc), encoding="utf-8")
+                repo_dir = seed_clean_git_repo(root / f"repo_{name}")
+                tree = root / f"tree_{name}"
+                tree.mkdir(parents=True, exist_ok=True)
+                spp_appliance.copy_tracked_source(repo_dir, tree / "opt/conf-proc")
+                with self.assertRaises(SystemExit, msg=f"manifest case {name} must raise SystemExit"):
+                    spp_appliance.verify_and_stage_speech_v2(tree, mpath, ws, repo=repo_dir)
+                self.assertFalse((tree / "opt/conf-proc/ratls_gateway_v2.py").exists(), name)
+                self.assertFalse((tree / "etc/spp/speech-v2-profiles.json").exists(), name)
+
+            def _mutate_runtime(mutator, name: str) -> None:
+                env = FakeMultiProfileV2Environment()
+                try:
+                    doc = json.loads(json.dumps(env.cfg_dict))
+                    mutator(doc, env)
+                    p = env.root / f"bad_{name}.json"
+                    p.write_text(json.dumps(doc), encoding="utf-8")
+                    with self.assertRaises(ValueError, msg=f"runtime case {name} must raise ValueError"):
+                        speech_v2_wire.load_v2_profiles_config(p)
+                finally:
+                    env.cleanup()
+
+            # CTC window > 240_000
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"].__setitem__("max_window_samples", 240001), "ctc_240001")
+            _mutate_runtime(lambda d, _e: d["profiles"]["indic-600m-ext2-r1-te"].__setitem__("max_window_samples", 240001), "ctc_240001")
+            # CTC missing external_weights
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"]["members"].pop(1), "ctc_missing_ext")
+            _mutate_runtime(lambda d, _e: d["profiles"]["indic-600m-ext2-r1-te"]["members"].pop(1), "ctc_missing_ext")
+            # CTC with encoder_graph
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"]["members"][0].__setitem__("role", "encoder_graph"), "ctc_enc_role")
+            _mutate_runtime(lambda d, _e: d["profiles"]["indic-600m-ext2-r1-te"]["members"][0].__setitem__("role", "encoder_graph"), "ctc_enc_role")
+            # CTC with 4th member
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"]["members"].append({"role": "decoder_graph", **extra_meta}), "ctc_extra4")
+            _mutate_runtime(
+                lambda d, e: (
+                    (Path(d["profiles"]["indic-600m-ext2-r1-te"]["generation_dir"]) / "extra.bin").write_bytes(b"extra"),
+                    d["profiles"]["indic-600m-ext2-r1-te"]["members"].append(
+                        {"role": "decoder_graph", "filename": "extra.bin", "size_bytes": 5, "sha256": hashlib.sha256(b"extra").hexdigest()}
+                    ),
+                ),
+                "ctc_extra4",
+            )
+            # Transducer window > 480_000
+            _mutate_manifest(lambda d: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__("max_window_samples", 480001), "trans_480001")
+            _mutate_runtime(lambda d, _e: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__("max_window_samples", 480001), "trans_480001")
+            # Transducer with CTC graph role
+            _mutate_manifest(lambda d: d["profiles"]["pathumma-0.6b-ext2-r1-th"]["members"][0].__setitem__("role", "graph"), "trans_graph_role")
+            _mutate_runtime(lambda d, _e: d["profiles"]["pathumma-0.6b-ext2-r1-th"]["members"][0].__setitem__("role", "graph"), "trans_graph_role")
+            # Transducer missing each required role
+            for miss_role in ("encoder_graph", "decoder_graph", "joiner_graph", "tokens"):
+                _mutate_manifest(
+                    lambda d, r=miss_role: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__(
+                        "members", [m for m in d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] if m["role"] != r]
+                    ),
+                    f"trans_miss_{miss_role}",
+                )
+                _mutate_runtime(
+                    lambda d, _e, r=miss_role: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__(
+                        "members", [m for m in d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] if m["role"] != r]
+                    ),
+                    f"trans_miss_{miss_role}",
+                )
+            # 5-member transducer containing all 4 required roles + 1 duplicate role (non-vacuous duplicate check)
+            def _dup_enc_5(d):
+                ms = [m for m in d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] if m["role"] != "external_weights"]
+                ms.append({"role": "encoder_graph", **extra_meta})
+                d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] = ms
+
+            _mutate_manifest(_dup_enc_5, "trans_dup_enc_5")
+            def _dup_enc_5_rt(d, _e):
+                gdir = Path(d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["generation_dir"])
+                (gdir / "extra.bin").write_bytes(b"extra")
+                ms = [m for m in d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] if m["role"] != "external_weights"]
+                ms.append({"role": "encoder_graph", "filename": "extra.bin", "size_bytes": 5, "sha256": hashlib.sha256(b"extra").hexdigest()})
+                d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] = ms
+
+            _mutate_runtime(_dup_enc_5_rt, "trans_dup_enc_5")
+            # Unknown adapter
+            _mutate_manifest(lambda d: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__("adapter", "sherpa-unknown-v9"), "unknown_adapter")
+            _mutate_runtime(lambda d, _e: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__("adapter", "sherpa-unknown-v9"), "unknown_adapter")
+            # Case-insensitive filename collision across members and notice
+            _mutate_manifest(
+                lambda d: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"][1].update(upper_tok_meta),
+                "ci_member_collision",
+            )
+            _mutate_manifest(
+                lambda d: d["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"].__setitem__("notice", upper_tok_meta),
+                "ci_notice_collision",
+            )
+            # Out-of-range / bool runtime & profile bounds must raise SystemExit (never raw ValueError)
+            _mutate_manifest(lambda d: d["runtime"].__setitem__("pool_size", True), "bool_pool_size")
+            _mutate_manifest(lambda d: d["runtime"].__setitem__("num_threads", 0), "zero_threads")
+            _mutate_manifest(lambda d: d["runtime"].__setitem__("request_timeout_s", 0.0), "zero_req_timeout")
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"].__setitem__("sample_rate", 8000), "bad_sr")
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"].__setitem__("max_window_samples", True), "bool_win")
+            _mutate_manifest(lambda d: d["profiles"]["indic-600m-ext2-r1-te"].__setitem__("expected_vocab_size", 0), "zero_vocab")
+
+            # Verify valid multi-profile manifest stages cleanly + produces valid SBOM
+            repo_ok = seed_clean_git_repo(root / "repo_ok")
+            tree_ok = root / "tree_ok"
+            tree_ok.mkdir(parents=True, exist_ok=True)
+            before_base = spp_appliance._inventory_files(tree_ok)
+            spp_appliance.copy_tracked_source(repo_ok, tree_ok / "opt/conf-proc")
+            head_rev = spp_appliance.require_clean_repo(repo_ok)
+            base_origin = {
+                "kind": "git",
+                "name": "conf-proc",
+                "version": head_rev[:12],
+                "sha256": "",
+                "revision": head_rev,
+                "files": sorted(spp_appliance._inventory_files(tree_ok) - before_base),
+            }
+            cfg_rel, v2_origins, meta = spp_appliance.verify_and_stage_speech_v2(
+                tree_ok, base_manifest_path, ws, repo=repo_ok
+            )
+            self.assertEqual(cfg_rel, "/etc/spp/speech-v2-profiles.json")
+            self.assertEqual(meta["speech_v2_max_window_ms"], 30000)
+            self.assertEqual(
+                meta["speech_v2_profiles"],
+                ["indic-600m-ext2-r1-te", "pathumma-0.6b-ext2-r1-th", "x-asr-zh-en-ext2-r1-zh-hans"],
+            )
+            dummy_boot = root / "boot-stub"
+            dummy_boot.write_bytes(b"boot")
+            sbom = generate_image_sbom(
+                tree_ok,
+                [base_origin, *v2_origins],
+                {
+                    "stub": dummy_boot,
+                    "kernel_bzimage": dummy_boot,
+                    "initrd": dummy_boot,
+                    "kernel_release": "6.8.0-test",
+                    "ukify": dummy_boot,
+                },
+            )
+            spdx_ids = [pkg["SPDXID"] for pkg in sbom["packages"]]
+            self.assertEqual(len(spdx_ids), len(set(spdx_ids)))
+            check_image_sbom(tree_ok, sbom)
+
+    def test_strict_ready_validation_sub1s_smoke_and_30s_pipe_deadlock_safety(self) -> None:
+        # 1. Duplicate member_digests (len + 1) and bad helper_protocol rejected
+        for bad_mode, expected_msg in (
+            ("dup_member_digests", "length mismatch"),
+            ("bad_helper_protocol", "helper_protocol"),
+        ):
+            env = FakeMultiProfileV2Environment(include_thai=False)
+            try:
+                env.set_control(mode=bad_mode)
+                cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+                worker = speech_v2_wire.SpchV1Worker(cfg, cfg.profiles["x-asr-zh-en-ext2-r1-zh-hans"])
+                with self.assertRaisesRegex(speech_v2_wire.SpchProtocolError, expected_msg):
+                    worker.start()
+                for pid in env.recorded_worker_pids():
+                    self.assertFalse(Path(f"/proc/{pid}").exists())
+            finally:
+                env.cleanup()
+
+        # 2. Sub-1s max_window_samples profile (8000 samples = 0.5 s) starts & self-smokes cleanly
+        env_sub = FakeMultiProfileV2Environment(include_thai=False, mandarin_max_window_samples=8000)
+        try:
+            cfg_sub = speech_v2_wire.load_v2_profiles_config(env_sub.config_path)
+            pool_sub = speech_v2_wire.SpeechV2Pool(cfg_sub)
+            pool_sub.start_and_verify()
+            try:
+                self.assertTrue(pool_sub.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans"))
+            finally:
+                pool_sub.close()
+            for pid in env_sub.recorded_worker_pids():
+                self.assertFalse(Path(f"/proc/{pid}").exists())
+        finally:
+            env_sub.cleanup()
+
+        # 3. 30 s (480_000 samples = 1,920,000 B f32le) decode succeeds AND hang_stdin_after_open reaps cleanly
+        pcm_30s = bytes(480_000 * 2)
+        env_30s = FakeMultiProfileV2Environment(include_thai=False, request_timeout_s=0.6)
+        try:
+            cfg_30s = speech_v2_wire.load_v2_profiles_config(env_30s.config_path)
+            zh_prof = cfg_30s.profiles["x-asr-zh-en-ext2-r1-zh-hans"]
+            # Direct worker: 30s ok, then hang_stdin_after_open -> SpchTimeoutError
+            worker = speech_v2_wire.SpchV1Worker(cfg_30s, zh_prof)
+            worker.start()
+            wpid = worker.pid
+            payload = worker.decode(pcm_30s, 480_000, timeout_s=3.0)
+            self.assertEqual(payload["text"], "")
+            env_30s.set_control(mode="hang_stdin_after_open")
+            worker.decode(golden_silence_pcm(), 16000, timeout_s=2.0)
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            with self.assertRaises(speech_v2_wire.SpchTimeoutError):
+                worker.decode(pcm_30s, 480_000, timeout_s=0.6)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            worker.kill_and_reap()
+            assert wpid is not None
+            self.assertFalse(Path(f"/proc/{wpid}").exists())
+
+            # Pool level: 30s hang_stdin_after_open -> V2PoolError(504) and reaps worker group
+            env_30s.set_control(mode="normal")
+            pool = speech_v2_wire.SpeechV2Pool(cfg_30s)
+            pool.start_and_verify()
+            try:
+                old_pids = set(pool.qualification_stats()["worker_pids"])
+                env_30s.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "hang_stdin_after_open"}})
+                meta_1s = speech_v2_wire.V2RequestMeta(
+                    2, "a" * 32, "x-asr-zh-en-ext2-r1-zh-hans", 16000, 16000, "token_onset",
+                    hashlib.sha256(golden_silence_pcm()).hexdigest(),
+                )
+                pool.submit(meta_1s, zh_prof, golden_silence_pcm(), timeout_s=2.0)
+                time.sleep(0.05)
+                meta_30s = speech_v2_wire.V2RequestMeta(
+                    2, "b" * 32, "x-asr-zh-en-ext2-r1-zh-hans", 16000, 480_000, "token_onset",
+                    hashlib.sha256(pcm_30s).hexdigest(),
+                )
+                with self.assertRaises(speech_v2_wire.V2PoolError) as err_ctx:
+                    pool.submit(meta_30s, zh_prof, pcm_30s, timeout_s=0.6)
+                self.assertEqual(err_ctx.exception.status, 504)
+                for pid in old_pids:
+                    if pid not in pool.qualification_stats()["worker_pids"]:
+                        self.assertFalse(Path(f"/proc/{pid}").exists())
+            finally:
+                pool.close()
+            for pid in env_30s.recorded_worker_pids():
+                self.assertFalse(Path(f"/proc/{pid}").exists())
+        finally:
+            env_30s.cleanup()
+
+    def test_multi_profile_coexistence_fault_isolation_header_rules_and_partial_startup_cleanup(self) -> None:
+        # 1. Partial startup cleanup: profile #1 opens cleanly, profile #2 opens cleanly then fails _self_smoke
+        env_partial = FakeMultiProfileV2Environment(include_thai=False, startup_timeout_s=2.0)
+        try:
+            env_partial.set_control(
+                profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "bad_smoke_payload"}}
+            )
+            cfg_p = speech_v2_wire.load_v2_profiles_config(env_partial.config_path)
+            pool_p = speech_v2_wire.SpeechV2Pool(cfg_p)
+            with self.assertRaises(speech_v2_wire.SpchProtocolError):
+                pool_p.start_and_verify()
+            pids = env_partial.recorded_worker_pids()
+            self.assertEqual(len(pids), 2, "both profile #1 and profile #2 must have spawned before smoke failed")
+            for pid in pids:
+                self.assertFalse(Path(f"/proc/{pid}").exists(), f"leaked worker pid {pid} after partial startup")
+        finally:
+            env_partial.cleanup()
+
+        # 2. Live multi-profile pool (Indic 15s + Thai 30s + Mandarin 30s): intake bounds, fault isolation, direct shim headers, metrics hygiene
+        env = FakeMultiProfileV2Environment(max_queue=1, request_timeout_s=0.7, startup_timeout_s=3.0)
+        cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+        pool = speech_v2_wire.SpeechV2Pool(cfg)
+        pool.start_and_verify()
+        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, v2_pool=pool)
+        port = shim.server_address[1]
+        t = threading.Thread(target=shim.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(shim.worker.ready.wait(10.0))
+
+            def _post(path: str, body: bytes):
+                return http_request(
+                    port, "POST", path, body=body, headers={"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"}
+                )
+
+            pcm_1s = golden_silence_pcm()
+            wav_1s = build_canonical_wav(pcm_1s)
+            pcm_30s = bytes(480_000 * 2)
+            wav_30s = build_canonical_wav(pcm_30s)
+            pcm_240001 = bytes(240_001 * 2)
+            wav_240001 = build_canonical_wav(pcm_240001)
+            pcm_480001 = bytes(480_001 * 2)
+            wav_480001 = build_canonical_wav(pcm_480001)
+
+            # 30s succeeds on Thai & Mandarin; 240,001 rejected on Indic; 480,001 rejected on Thai & Mandarin
+            for pid in ("pathumma-0.6b-ext2-r1-th", "x-asr-zh-en-ext2-r1-zh-hans"):
+                st, hdrs, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_30s, profile_id=pid), wav_30s))
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs["x-sol-audio-milliseconds"], "30000")
+                st_hi, hdrs_hi, body_hi = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_480001, profile_id=pid), wav_480001))
+                self.assertEqual(st_hi, 400)
+                self.assertEqual(json.loads(body_hi)["reason"], "audio_window_too_long")
+                self.assertNotIn("x-sol-audio-milliseconds", hdrs_hi)
+
+            st_te_hi, hdrs_te_hi, body_te_hi = _post(
+                "/v2/audio/transcriptions",
+                build_v2_multipart(make_meta(pcm_240001, profile_id="indic-600m-ext2-r1-te"), wav_240001),
+            )
+            self.assertEqual(st_te_hi, 400)
+            self.assertEqual(json.loads(body_te_hi)["reason"], "audio_window_too_long")
+            self.assertNotIn("x-sol-audio-milliseconds", hdrs_te_hi)
+
+            # Fault isolation: hang Mandarin (504) while Indic, Thai, and v1 Parakeet continue serving 200 OK
+            env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "hang_decode"}})
+            zh_res: list[tuple[int, dict[str, str]]] = []
+            pcm_22500 = bytes(360_000 * 2)
+            wav_22500 = build_canonical_wav(pcm_22500)
+            zh_body_225 = build_v2_multipart(make_meta(pcm_22500, profile_id="x-asr-zh-en-ext2-r1-zh-hans"), wav_22500)
+
+            def _call_zh_hang():
+                s, h, _ = _post("/v2/audio/transcriptions", zh_body_225)
+                zh_res.append((s, h))
+
+            th_hang = threading.Thread(target=_call_zh_hang)
+            th_hang.start()
+            time.sleep(0.1)
+            # Sibling profiles & v1 still succeed while Mandarin hangs!
+            st_te, _, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="indic-600m-ext2-r1-te"), wav_1s))
+            st_th, _, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), wav_1s))
+            st_v1, _, _ = _post("/v1/audio/transcriptions", build_v1_multipart(wav_1s))
+            self.assertEqual((st_te, st_th, st_v1), (200, 200, 200))
+            th_hang.join(timeout=5.0)
+            self.assertEqual(zh_res[0][0], 504)
+            self.assertEqual(zh_res[0][1].get("x-sol-audio-milliseconds"), "22500")
+
+            # While Mandarin is respawning in hang_open (503 -> NO header), siblings still serve 200!
+            env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "hang_open"}})
+            st_503, hdrs_503, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="x-asr-zh-en-ext2-r1-zh-hans"), wav_1s))
+            self.assertEqual(st_503, 503)
+            self.assertNotIn("x-sol-audio-milliseconds", hdrs_503)
+            st_th2, _, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), wav_1s))
+            self.assertEqual(st_th2, 200)
+
+            # Recover Mandarin, then test 500 crash (actual 1000 ms header) and 429 queue full (NO header)
+            env.set_control(profiles={})
+            deadline = time.monotonic() + 8.0
+            while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans"))
+
+            env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "crash_decode"}})
+            st_500, hdrs_500, _ = _post("/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="x-asr-zh-en-ext2-r1-zh-hans"), wav_1s))
+            self.assertEqual(st_500, 500)
+            self.assertEqual(hdrs_500.get("x-sol-audio-milliseconds"), "1000")
+            env.set_control(profiles={})
+            deadline = time.monotonic() + 8.0
+            while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            # Direct shim 429 omits X-Sol-Audio-Milliseconds
+            env.set_control(profiles={"pathumma-0.6b-ext2-r1-th": {"delay_s": 0.45}})
+            th_body = build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), wav_1s)
+            bgs = [threading.Thread(target=_post, args=("/v2/audio/transcriptions", th_body)) for _ in range(2)]
+            for bt in bgs:
+                bt.start()
+            dq = time.monotonic() + 2.0
+            while pool.queue_depth() < 1 and time.monotonic() < dq:
+                time.sleep(0.02)
+            st_429, hdrs_429, _ = _post("/v2/audio/transcriptions", th_body)
+            self.assertEqual(st_429, 429)
+            self.assertNotIn("x-sol-audio-milliseconds", hdrs_429)
+            env.set_control(profiles={})
+            for bt in bgs:
+                bt.join(timeout=5.0)
+
+            # Metrics & /v1/audio/models hygiene
+            mst, _, mbody = http_request(port, "GET", "/metrics")
+            self.assertEqual(mst, 200)
+            mtxt = mbody.decode("utf-8").lower()
+            for banned in ("indic", "pathumma", "x-asr", "transducer", "zipformer", "zh-hans"):
+                self.assertNotIn(banned, mtxt)
+            _, _, models_body = http_request(port, "GET", "/v1/audio/models")
+            self.assertEqual([item["id"] for item in json.loads(models_body)["data"]], [asr_shim.MODEL_ID])
+        finally:
+            shim.shutdown()
+            shim.server_close()
+            t.join(timeout=5.0)
+            env.cleanup()
+
+
+class MixedRelayDurationAccountingTest(unittest.TestCase):
+    """Real RA-TLS relay duration accounting across default 15s, mixed 30s, <15s ceiling, main(), and assemble_rootfs_prod."""
+
+    _stage_tmp: tempfile.TemporaryDirectory
+    _staged_gw_v2 = None
+    _staged_shim_v2 = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._stage_tmp = tempfile.TemporaryDirectory(dir="/var/tmp", prefix="speech-v2-acct-stage-")
+        tree, *_ = stage_opt_in_tree(Path(cls._stage_tmp.name))
+        cls._staged_gw_v2 = load_module_from_path(
+            "staged_ratls_gateway_v2_acct", tree / "opt/conf-proc/ratls_gateway_v2.py"
+        )
+        cls._staged_shim_v2 = load_module_from_path(
+            "staged_asr_shim_v2_acct", tree / "opt/conf-proc/asr_shim_v2.py"
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._stage_tmp.cleanup()
+
+    def test_mixed_15s_and_30s_relay_accounting_short_failures_lower_ceiling_and_v1_zero(self) -> None:
+        # Part A: Real multi-profile shim + mixed 30s gateway relay
+        env = FakeMultiProfileV2Environment(max_queue=1, request_timeout_s=0.6, startup_timeout_s=3.0)
+        cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+        pool = speech_v2_wire.SpeechV2Pool(cfg)
+        pool.start_and_verify()
+        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, request_timeout_s=0.6, v2_pool=pool)
+        shim_port = shim.server_address[1]
+        shim_t = threading.Thread(target=shim.serve_forever, daemon=True)
+        shim_t.start()
+        auth = FakeAuthorizer(gw_mod=self._staged_gw_v2)
+        gw, gw_t = start_inprocess_gateway(
+            self._staged_gw_v2, shim_port, enable_audio_v2=True, audio_v2_max_window_ms=30000, authorizer=auth
+        )
+        try:
+            self.assertTrue(shim.worker.ready.wait(10.0))
+            conn, raw = open_ratls_client(gw.server_address[1])
+            try:
+                expected = 0
+                # 15s Indic 200 (1001 ms, 15000 ms) + 30s Thai/Mandarin 200 (22500 ms, 30000 ms)
+                for pid, n_samples, ms in (
+                    ("indic-600m-ext2-r1-te", 16001, 1001),
+                    ("indic-600m-ext2-r1-te", 240000, 15000),
+                    ("pathumma-0.6b-ext2-r1-th", 360000, 22500),
+                    ("x-asr-zh-en-ext2-r1-zh-hans", 480000, 30000),
+                ):
+                    pcm = bytes(n_samples * 2)
+                    st, hdrs, _ = send_tls_post(
+                        conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm, profile_id=pid), build_canonical_wav(pcm))
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertNotIn("x-sol-audio-milliseconds", hdrs)
+                    expected += allowance_mod.audio_units(ms, auth.policy)
+                    self.assertEqual(allowance_used(gw), expected)
+
+                # Short (1000 ms) AND long (22500 ms) Mandarin 500/504 charge actual PCM ms (NOT 30,000 ms!)
+                pcm_1s = golden_silence_pcm()
+                pcm_225 = bytes(360_000 * 2)
+                env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "crash_decode"}})
+                st_500s, h_500s, _ = send_tls_post(
+                    conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="x-asr-zh-en-ext2-r1-zh-hans"), build_canonical_wav(pcm_1s))
+                )
+                self.assertEqual(st_500s, 500)
+                self.assertNotIn("x-sol-audio-milliseconds", h_500s)
+                expected += allowance_mod.audio_units(1000, auth.policy)
+                self.assertEqual(allowance_used(gw), expected)
+
+                env.set_control(profiles={})
+                dl = time.monotonic() + 8.0
+                while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < dl:
+                    time.sleep(0.05)
+
+                env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "hang_decode"}})
+                st_504s, h_504s, _ = send_tls_post(
+                    conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_1s, profile_id="x-asr-zh-en-ext2-r1-zh-hans"), build_canonical_wav(pcm_1s))
+                )
+                self.assertEqual(st_504s, 504)
+                self.assertNotIn("x-sol-audio-milliseconds", h_504s)
+                expected += allowance_mod.audio_units(1000, auth.policy)
+                self.assertEqual(allowance_used(gw), expected)
+
+                env.set_control(profiles={})
+                dl = time.monotonic() + 8.0
+                while not pool.is_profile_ready("x-asr-zh-en-ext2-r1-zh-hans") and time.monotonic() < dl:
+                    time.sleep(0.05)
+
+                # Queued 504 on 22.5s Thai clip -> charges actual 22,500 ms
+                env.set_control(profiles={"pathumma-0.6b-ext2-r1-th": {"delay_s": 0.9}})
+                th_1s_body = build_v2_multipart(make_meta(pcm_1s, profile_id="pathumma-0.6b-ext2-r1-th"), build_canonical_wav(pcm_1s))
+                bg = threading.Thread(
+                    target=http_request,
+                    args=(shim_port, "POST", "/v2/audio/transcriptions", th_1s_body, {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"}),
+                )
+                bg.start()
+                time.sleep(0.1)
+                st_q504, h_q504, _ = send_tls_post(
+                    conn, "/v2/audio/transcriptions", build_v2_multipart(make_meta(pcm_225, profile_id="pathumma-0.6b-ext2-r1-th"), build_canonical_wav(pcm_225))
+                )
+                self.assertEqual(st_q504, 504)
+                self.assertNotIn("x-sol-audio-milliseconds", h_q504)
+                expected += allowance_mod.audio_units(22500, auth.policy)
+                self.assertEqual(allowance_used(gw), expected)
+                env.set_control(profiles={})
+                bg.join(timeout=5.0)
+            finally:
+                conn.close()
+                raw.close()
+        finally:
+            gw.shutdown()
+            gw.server_close()
+            gw_t.join(timeout=5.0)
+            shim.shutdown()
+            shim.server_close()
+            shim_t.join(timeout=5.0)
+            env.cleanup()
+
+        # Part B: Scripted upstream verifying default 15s, mixed 30s (fallback 15s), lower 10s (fallback 10s), v2 0-reject, and v1 0-accept
+        def _run_scripted(max_ms_arg: int | None, cases: list[tuple[str, bytes, int]]) -> None:
+            listener = socket.create_server(("127.0.0.1", 0))
+            up_port = listener.getsockname()[1]
+
+            def _serve() -> None:
+                for _path, payload, _exp_ms in cases:
+                    c, _ = listener.accept()
+                    try:
+                        c.settimeout(5)
+                        c.recv(4096)
+                        if payload:
+                            c.sendall(payload)
+                    finally:
+                        c.close()
+
+            st_thread = threading.Thread(target=_serve, daemon=True)
+            st_thread.start()
+            auth_s = FakeAuthorizer(gw_mod=self._staged_gw_v2)
+            gw_s, gw_st = start_inprocess_gateway(
+                self._staged_gw_v2,
+                up_port,
+                enable_audio_v2=True,
+                audio_v2_max_window_ms=max_ms_arg,
+                authorizer=auth_s,
+            )
+            try:
+                conn, raw = open_ratls_client(gw_s.server_address[1])
+                expected_u = 0
+                try:
+                    for path, payload, exp_ms in cases:
+                        if payload:
+                            _status, hdrs, _ = send_tls_post(conn, path, b"x")
+                            self.assertNotIn("x-sol-audio-milliseconds", hdrs)
+                        else:
+                            try:
+                                send_tls_post(conn, path, b"x")
+                            except (ConnectionError, SSL.Error):
+                                pass
+                        expected_u += allowance_mod.audio_units(exp_ms, auth_s.policy)
+                        time.sleep(0.03)
+                        self.assertEqual(allowance_used(gw_s), expected_u, f"max={max_ms_arg} path={path} exp_ms={exp_ms}")
+                finally:
+                    conn.close()
+                    raw.close()
+            finally:
+                gw_s.shutdown()
+                gw_s.server_close()
+                gw_st.join(timeout=5.0)
+                listener.close()
+                st_thread.join(timeout=5.0)
+
+        # Default (None -> 15000): 20000 rejected -> 15000 fallback
+        _run_scripted(
+            None,
+            [
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 15000\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 20000\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"", 15000),
+            ],
+        )
+        # Mixed 30000: 1..=30000 accepted; 0, missing, abc, dup, 30001, EOF -> 15000 fallback; v1 0 -> 0; v1 504 -> 330000
+        _run_scripted(
+            30000,
+            [
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 27500\r\nContent-Length: 2\r\n\r\n{}", 27500),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 30000\r\nContent-Length: 2\r\n\r\n{}", 30000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 0\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 30001\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: abc\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 1000\r\nX-Sol-Audio-Milliseconds: 2000\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}", 15000),
+                ("/v1/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 0\r\nContent-Length: 2\r\n\r\n{}", 0),
+                ("/v1/audio/transcriptions", b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 2\r\n\r\n{}", 330000),
+                ("/v2/audio/transcriptions", b"", 15000),
+            ],
+        )
+        # Lower ceiling 10000: 1..=10000 accepted; 0, 12000, missing, EOF -> 10000 fallback
+        _run_scripted(
+            10000,
+            [
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 8500\r\nContent-Length: 2\r\n\r\n{}", 8500),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 0\r\nContent-Length: 2\r\n\r\n{}", 10000),
+                ("/v2/audio/transcriptions", b"HTTP/1.1 200 OK\r\nX-Sol-Audio-Milliseconds: 12000\r\nContent-Length: 2\r\n\r\n{}", 10000),
+                ("/v2/audio/transcriptions", b"", 10000),
+            ],
+        )
+
+    def test_gateway_cli_main_forwarding_and_negative_bounds(self) -> None:
+        # 1. main() forwards --audio-v2-max-window-ms 30000 into GatewayServer
+        captured: dict[str, object] = {}
+
+        class _FakeServer:
+            server_address = ("127.0.0.1", 0)
+
+            def __init__(self, *_a, **kw):
+                captured.update(kw)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def serve_forever(self):
+                raise KeyboardInterrupt()
+
+        base_cli = [
+            "ratls_gateway_v2.py",
+            "--collector-command",
+            "true",
+            "--entitlement-url",
+            "http://127.0.0.1:9/auth",
+            "--metrics-port",
+            "0",
+        ]
+        with (
+            mock.patch.object(sys, "argv", [*base_cli, "--enable-audio-v2", "--audio-v2-max-window-ms", "30000"]),
+            mock.patch.object(self._staged_gw_v2, "GatewayServer", _FakeServer),
+            mock.patch.object(self._staged_gw_v2, "LoopbackMetricsServer", lambda *_a, **_k: mock.MagicMock()),
+            mock.patch("spp_health_push.SnapshotWriter", lambda *_a, **_k: mock.MagicMock()),
+        ):
+            self.assertEqual(self._staged_gw_v2.main(), 0)
+        self.assertIs(captured["enable_audio_v2"], True)
+        self.assertEqual(captured["audio_v2_max_window_ms"], 30000)
+
+        # 2. main() rejects --audio-v2-max-window-ms 15000 without --enable-audio-v2 AND out-of-range values
+        for bad_flags, err_pat in (
+            (["--audio-v2-max-window-ms", "15000"], "--enable-audio-v2"),
+            (["--enable-audio-v2", "--audio-v2-max-window-ms", "0"], "1..=30000"),
+            (["--enable-audio-v2", "--audio-v2-max-window-ms", "-1"], "1..=30000"),
+            (["--enable-audio-v2", "--audio-v2-max-window-ms", "30001"], "1..=30000"),
+        ):
+            with mock.patch.object(sys, "argv", [*base_cli, *bad_flags]):
+                with self.assertRaisesRegex(SystemExit, err_pat):
+                    self._staged_gw_v2.main()
+
+        # Non-int CLI value rejected by argparse
+        with self.assertRaises(SystemExit) as ctx_nonint:
+            self._staged_gw_v2.build_parser().parse_args(["--enable-audio-v2", "--audio-v2-max-window-ms", "abc"])
+        self.assertNotEqual(ctx_nonint.exception.code, 0)
+
+        # 3. Direct GatewayServer & unit_gateway reject bool, out-of-range, and enable_audio_v2=False with max_window_ms
+        collector = self._staged_gw_v2.CommandCollector([sys.executable, str(ROOT / "test" / "fake-ratls-collector.py")], timeout=5)
+        auth = FakeAuthorizer(gw_mod=self._staged_gw_v2)
+        for bad_kw in (
+            {"enable_audio_v2": False, "audio_v2_max_window_ms": 15000},
+            {"enable_audio_v2": True, "audio_v2_max_window_ms": True},
+            {"enable_audio_v2": True, "audio_v2_max_window_ms": 0},
+            {"enable_audio_v2": True, "audio_v2_max_window_ms": -1},
+            {"enable_audio_v2": True, "audio_v2_max_window_ms": 30001},
+            {"enable_audio_v2": 1},
+        ):
+            with self.assertRaises(ValueError, msg=f"GatewayServer must reject {bad_kw}"):
+                self._staged_gw_v2.GatewayServer(("127.0.0.1", 0), collector, auth, ("127.0.0.1", 9), 5, **bad_kw)
+            with self.assertRaises(ValueError, msg=f"unit_gateway must reject {bad_kw}"):
+                spp_appliance.unit_gateway("prod", **bad_kw)
+
+    def test_assemble_rootfs_prod_single_read_gateway_wiring_and_template_check(self) -> None:
+        # 1. Template check: valid strict JSON, 3 example profiles, still rejected as unpopulated template
+        tpl_path = ROOT / "appliance" / "speech-v2-manifest.template.json"
+        tpl_doc = speech_v2_wire.loads_strict_json(tpl_path.read_bytes())
+        self.assertEqual(tpl_doc["status"], "template_replace_all_placeholders_before_build")
+        self.assertEqual(
+            sorted(tpl_doc["profiles"].keys()),
+            ["indic-600m-ext2-r1-te", "pathumma-0.6b-ext2-r1-th", "x-asr-zh-en-ext2-r1-zh-hans"],
+        )
+        self.assertEqual(tpl_doc["profiles"]["pathumma-0.6b-ext2-r1-th"]["overlap_samples"], 24000)
+        self.assertEqual(tpl_doc["profiles"]["pathumma-0.6b-ext2-r1-th"]["expected_vocab_size"], 2048)
+        self.assertEqual(tpl_doc["profiles"]["pathumma-0.6b-ext2-r1-th"]["expected_subsampling_factor"], 8)
+        self.assertEqual(
+            [m["filename"] for m in tpl_doc["profiles"]["pathumma-0.6b-ext2-r1-th"]["members"] if m["role"] == "joiner_graph"],
+            ["joiner.onnx"],
+        )
+        self.assertEqual(tpl_doc["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["overlap_samples"], 24000)
+        self.assertEqual(tpl_doc["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["expected_vocab_size"], 5000)
+        self.assertNotIn("expected_subsampling_factor", tpl_doc["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"])
+        self.assertEqual(
+            [m["filename"] for m in tpl_doc["profiles"]["x-asr-zh-en-ext2-r1-zh-hans"]["members"] if m["role"] == "joiner_graph"],
+            ["joiner.int8.onnx"],
+        )
+
+        # 2. Real assemble_rootfs_prod -> real assemble_serving_rootfs -> unit_gateway across 15000, 20000, 30000 ms
+        cases = [
+            ("indic_15s", {"include_thai": False, "include_mandarin": False}, 15000),
+            ("custom_20s", {"include_thai": False, "include_mandarin": True, "mandarin_max_window_samples": 320000}, 20000),
+            ("mixed_30s", {"include_thai": True, "include_mandarin": True, "mandarin_max_window_samples": 480000}, 30000),
+        ]
+        for label, opts, expected_ms in cases:
+            with tempfile.TemporaryDirectory(dir="/var/tmp", prefix=f"speech-v2-prodwire-{label}-") as tmpdir:
+                root = Path(tmpdir)
+                work = root / "work"
+                work.mkdir()
+                ws = root / "ws"
+                manifest_path, _ = build_multi_profile_manifest(root, ws, **opts)
+                repo_dir = seed_clean_git_repo(root / "repo")
+
+                # Minimal fake base directories for assemble_serving_rootfs
+                sglang_dir = root / "sglang_rootfs"
+                for sub in (
+                    "etc/systemd/system/multi-user.target.wants",
+                    "etc/systemd/system/getty.target.wants",
+                    "opt/spp",
+                    "opt/conf-proc",
+                    "usr/sbin",
+                    "usr/bin",
+                ):
+                    (sglang_dir / sub).mkdir(parents=True, exist_ok=True)
+                (sglang_dir / "etc/machine-id").write_text("seed\n", encoding="utf-8")
+                (sglang_dir / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+                (sglang_dir / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+                dummy_dirs = {}
+                for key in ("ASR_OS_ROOT", "ASR_SITE", "QWEN", "PYDEPS", "COLLECTOR_SITE", "DRIVER_DEBS"):
+                    d = root / key.lower()
+                    d.mkdir()
+                    if key != "DRIVER_DEBS":
+                        (d / ".keep").write_bytes(b"k")
+                    dummy_dirs[key] = d
+                (sglang_dir / "usr/lib/x86_64-linux-gnu").mkdir(parents=True, exist_ok=True)
+                (sglang_dir / "var/cache/ldconfig").mkdir(parents=True, exist_ok=True)
+                (sglang_dir / "opt/asr-root/usr/lib/x86_64-linux-gnu").mkdir(parents=True, exist_ok=True)
+                (sglang_dir / "opt/asr-root/usr/lib/x86_64-linux-gnu/libmpdec.so.2.5.1").write_bytes(b"mpdec")
+                (sglang_dir / "opt/asr-root/usr/lib/x86_64-linux-gnu/libmpdec++.so.2.5.1").write_bytes(b"mpdec++")
+                parakeet = root / "parakeet.nemo"
+                parakeet.write_bytes(b"p")
+                nft_pkg = root / "nft.deb"
+                nft_pkg.write_bytes(b"n")
+                paths = {
+                    "SGLANG_ROOTFS": sglang_dir,
+                    "PARAKEET": parakeet,
+                    "NFT_PKG": nft_pkg,
+                    **dummy_dirs,
+                }
+
+                def _fake_disk_run(argv: list[str], **_kwargs):
+                    cmd_str = argv[-1]
+                    if "cp -al " in cmd_str and str(sglang_dir) in cmd_str:
+                        shutil.copytree(sglang_dir, work / "rootfs-tree", dirs_exist_ok=True)
+                    return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+                manifest_reads = 0
+                orig_read_bytes = Path.read_bytes
+
+                def _counting_read_bytes(self_path: Path) -> bytes:
+                    nonlocal manifest_reads
+                    if self_path.resolve() == manifest_path.resolve():
+                        manifest_reads += 1
+                    return orig_read_bytes(self_path)
+
+                with (
+                    mock.patch.object(spp_appliance, "REPO", repo_dir),
+                    mock.patch.object(Path, "read_bytes", _counting_read_bytes),
+                    mock.patch.object(spp_appliance.spp_disk, "run", side_effect=_fake_disk_run),
+                    mock.patch("sglang_patches.apply", return_value=[]),
+                    mock.patch.object(spp_appliance, "install_h100_stack", return_value=[]),
+                    mock.patch.object(spp_appliance, "install_prod_hardening", return_value=None),
+                    mock.patch.object(spp_appliance, "smoke_imports", return_value=None),
+                ):
+                    tree, _origins, meta = spp_appliance.assemble_rootfs_prod(
+                        work, paths, "prod", speech_v2_manifest=manifest_path, workspace=ws
+                    )
+
+                self.assertEqual(manifest_reads, 1, f"{label}: manifest must be read exactly once")
+                self.assertEqual(meta["speech_v2_max_window_ms"], expected_ms)
+                gw_unit = (tree / "etc/systemd/system/spp-gateway.service").read_text(encoding="utf-8")
+                self.assertIn(f"--enable-audio-v2 --audio-v2-max-window-ms {expected_ms}", gw_unit)
+                self.assertIn("/opt/conf-proc/ratls_gateway_v2.py ", gw_unit)
+                self.assertIn("User=spp-gateway", gw_unit)
+                exec_line = next(line.split("=", 1)[1] for line in gw_unit.splitlines() if line.startswith("ExecStart="))
+                staged_gw_mod = load_module_from_path(f"staged_gw_prodwire_{label}", tree / "opt/conf-proc/ratls_gateway_v2.py")
+                parsed = staged_gw_mod.build_parser().parse_args(shlex.split(exec_line)[2:])
+                self.assertTrue(parsed.enable_audio_v2)
+                self.assertEqual(parsed.audio_v2_max_window_ms, expected_ms)
 
 
 if __name__ == "__main__":

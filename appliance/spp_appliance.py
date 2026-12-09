@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -384,7 +385,19 @@ def unit_asr(stage: str, *, speech_v2_config: str | None = None) -> str:
     return unit
 
 
-def unit_gateway(stage: str, *, enable_audio_v2: bool = False) -> str:
+def unit_gateway(
+    stage: str,
+    *,
+    enable_audio_v2: bool = False,
+    audio_v2_max_window_ms: int | None = None,
+) -> str:
+    if type(enable_audio_v2) is not bool:
+        raise ValueError("enable_audio_v2 must be a boolean")
+    if audio_v2_max_window_ms is not None:
+        if not enable_audio_v2:
+            raise ValueError("audio_v2_max_window_ms requires enable_audio_v2")
+        if type(audio_v2_max_window_ms) is not int or not (1 <= audio_v2_max_window_ms <= 30000):
+            raise ValueError("audio_v2_max_window_ms must be an integer in 1..=30000")
     unit = UNIT_GATEWAY
     if enable_audio_v2:
         unit = _replace_once(
@@ -393,10 +406,13 @@ def unit_gateway(stage: str, *, enable_audio_v2: bool = False) -> str:
             "/opt/conf-proc/ratls_gateway_v2.py ",
             label="unit_gateway script",
         )
+        v2_flags = "--status-proofs --enable-audio-v2"
+        if audio_v2_max_window_ms is not None:
+            v2_flags += f" --audio-v2-max-window-ms {audio_v2_max_window_ms}"
         unit = _replace_once(
             unit,
             "--status-proofs\n",
-            "--status-proofs --enable-audio-v2\n",
+            f"{v2_flags}\n",
             label="unit_gateway flags",
         )
     if stage not in PROD_STAGES:
@@ -956,24 +972,35 @@ def compute_build_id(
     return hashlib.sha256(build_id_input.encode("ascii")).hexdigest()
 
 
-def verify_and_stage_speech_v2(
-    tree: Path,
+@dataclasses.dataclass(frozen=True)
+class VerifiedSpeechV2Manifest:
+    manifest_sha: str
+    pool_size: int
+    num_threads: int
+    max_queue: int
+    startup_timeout_s: float
+    request_timeout_s: float
+    shutdown_timeout_s: float
+    worker_version: str
+    worker_binary: tuple[str, Path, int, str]
+    ort_library: tuple[str, Path, int, str]
+    verified_notices: tuple[tuple[str, Path], ...]
+    verified_profiles: tuple[
+        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]],
+        ...,
+    ]
+    max_window_ms: int
+
+
+def load_and_verify_speech_v2_manifest(
     manifest_path: Path,
     workspace: Path,
-    *,
-    repo: Path = REPO,
-) -> tuple[str, list[dict[str, object]], dict[str, object]]:
-    """Verify pinned speech-v2 artifacts and stage them into the read-only rootfs.
-
-    Validates all manifest inputs, workspace files, repository cleanliness, and
-    the preimage-pinned gateway delta before writing any file into ``tree``.
-    """
+) -> VerifiedSpeechV2Manifest:
+    """Read and cryptographically verify a pinned speech-v2 manifest once without mutating tree."""
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
-    import speech_v2_gateway_patch
     import speech_v2_wire
 
-    # Phase 1: Validate all inputs and derive the gateway patch before mutating tree.
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise SystemExit(f"speech-v2 manifest {manifest_path} is missing or a symlink")
     manifest_bytes = manifest_path.read_bytes()
@@ -990,12 +1017,21 @@ def verify_and_stage_speech_v2(
     runtime = doc.get("runtime", {})
     if not isinstance(runtime, dict):
         raise SystemExit("speech-v2 manifest runtime must be an object")
-    pool_size = speech_v2_wire._parse_bounded_int(runtime.get("pool_size", 1), "pool_size", 1, 4)
-    num_threads = speech_v2_wire._parse_bounded_int(runtime.get("num_threads", 4), "num_threads", 1, 16)
-    max_queue = speech_v2_wire._parse_bounded_int(runtime.get("max_queue", 4), "max_queue", 1, 32)
-    startup_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("startup_timeout_s", 30.0), "startup_timeout_s", 0.5, 300.0)
-    request_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("request_timeout_s", 30.0), "request_timeout_s", 0.1, 120.0)
-    shutdown_timeout_s = speech_v2_wire._parse_bounded_float(runtime.get("shutdown_timeout_s", 5.0), "shutdown_timeout_s", 0.1, 30.0)
+    try:
+        pool_size = speech_v2_wire._parse_bounded_int(runtime.get("pool_size", 1), "pool_size", 1, 4)
+        num_threads = speech_v2_wire._parse_bounded_int(runtime.get("num_threads", 4), "num_threads", 1, 16)
+        max_queue = speech_v2_wire._parse_bounded_int(runtime.get("max_queue", 4), "max_queue", 1, 32)
+        startup_timeout_s = speech_v2_wire._parse_bounded_float(
+            runtime.get("startup_timeout_s", 30.0), "startup_timeout_s", 0.5, 300.0
+        )
+        request_timeout_s = speech_v2_wire._parse_bounded_float(
+            runtime.get("request_timeout_s", 30.0), "request_timeout_s", 0.1, 120.0
+        )
+        shutdown_timeout_s = speech_v2_wire._parse_bounded_float(
+            runtime.get("shutdown_timeout_s", 5.0), "shutdown_timeout_s", 0.1, 30.0
+        )
+    except ValueError as exc:
+        raise SystemExit(f"speech-v2 manifest runtime invalid: {exc}") from exc
 
     worker = doc.get("worker")
     if not isinstance(worker, dict):
@@ -1047,7 +1083,10 @@ def verify_and_stage_speech_v2(
     if not isinstance(profiles_raw, dict) or not profiles_raw:
         raise SystemExit("speech-v2 manifest profiles must be a non-empty object")
 
-    verified_profiles: list[tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]]] = []
+    verified_profiles: list[
+        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]]
+    ] = []
+    max_window_ms = 0
     for profile_id, p_entry in sorted(profiles_raw.items()):
         if not speech_v2_wire.is_safe_plain_name(profile_id):
             raise SystemExit(f"speech-v2 invalid profile_id: {profile_id!r}")
@@ -1056,47 +1095,60 @@ def verify_and_stage_speech_v2(
         if p_entry.get("enabled") is not True:
             raise SystemExit(f"speech-v2 disabled profile prohibited in manifest: {profile_id!r}")
         adapter = p_entry.get("adapter")
-        if adapter not in speech_v2_wire.ALLOWED_ADAPTERS:
-            raise SystemExit(f"speech-v2 unsupported adapter for {profile_id!r}")
+        try:
+            adapter_spec = speech_v2_wire.adapter_role_spec(adapter)
+        except ValueError as exc:
+            raise SystemExit(f"speech-v2 unsupported adapter for {profile_id!r}: {exc}") from exc
+        assert isinstance(adapter, str)
         precision = p_entry.get("precision")
         if precision not in speech_v2_wire.ALLOWED_PRECISIONS:
             raise SystemExit(f"speech-v2 unsupported precision for {profile_id!r}")
-        sample_rate = speech_v2_wire._parse_bounded_int(
-            p_entry.get("sample_rate"), "sample_rate", 16000, 16000
-        )
-        max_window_samples = speech_v2_wire._parse_bounded_int(
-            p_entry.get("max_window_samples"), "max_window_samples", 1, speech_v2_wire.MAX_V2_WINDOW_SAMPLES
-        )
-        expected_vocab_size = p_entry.get("expected_vocab_size")
-        if expected_vocab_size is not None:
-            expected_vocab_size = speech_v2_wire._parse_bounded_int(
-                expected_vocab_size, "expected_vocab_size", 1, 10_000_000
+        try:
+            sample_rate = speech_v2_wire._parse_bounded_int(
+                p_entry.get("sample_rate"), "sample_rate", 16000, 16000
             )
-        expected_subsampling_factor = p_entry.get("expected_subsampling_factor")
-        if expected_subsampling_factor is not None:
-            expected_subsampling_factor = speech_v2_wire._parse_bounded_int(
-                expected_subsampling_factor, "expected_subsampling_factor", 1, 1024
+            max_window_samples = speech_v2_wire._parse_bounded_int(
+                p_entry.get("max_window_samples"),
+                "max_window_samples",
+                1,
+                adapter_spec.max_window_samples,
             )
+            expected_vocab_size = p_entry.get("expected_vocab_size")
+            if expected_vocab_size is not None:
+                expected_vocab_size = speech_v2_wire._parse_bounded_int(
+                    expected_vocab_size, "expected_vocab_size", 1, 10_000_000
+                )
+            expected_subsampling_factor = p_entry.get("expected_subsampling_factor")
+            if expected_subsampling_factor is not None:
+                expected_subsampling_factor = speech_v2_wire._parse_bounded_int(
+                    expected_subsampling_factor, "expected_subsampling_factor", 1, 1024
+                )
+        except ValueError as exc:
+            raise SystemExit(f"speech-v2 profile {profile_id!r} invalid bounds: {exc}") from exc
         members_raw = p_entry.get("members")
-        if not isinstance(members_raw, list) or len(members_raw) != 3:
-            raise SystemExit(f"speech-v2 profile {profile_id!r} must declare exactly 3 members")
+        if not isinstance(members_raw, list):
+            raise SystemExit(f"speech-v2 profile {profile_id!r} members must be a list")
 
-        seen_roles: set[str] = set()
+        member_roles: list[object] = []
+        for idx, member_entry in enumerate(members_raw):
+            if not isinstance(member_entry, dict):
+                raise SystemExit(f"speech-v2 profile {profile_id!r} member[{idx}] invalid")
+            member_roles.append(member_entry.get("role"))
+        try:
+            speech_v2_wire.validate_adapter_member_roles(adapter, member_roles)
+        except ValueError as exc:
+            raise SystemExit(f"speech-v2 profile {profile_id!r} invalid member roles: {exc}") from exc
+
         seen_names: set[str] = set()
         runtime_members: list[dict[str, object]] = []
         member_copies: list[tuple[str, Path]] = []
         for idx, member_entry in enumerate(members_raw):
-            if not isinstance(member_entry, dict):
-                raise SystemExit(f"speech-v2 profile {profile_id!r} member[{idx}] invalid")
-            role = member_entry.get("role")
-            if role not in speech_v2_wire.REQUIRED_MEMBER_ROLES or role in seen_roles:
-                raise SystemExit(f"speech-v2 profile {profile_id!r} invalid/duplicate role {role!r}")
+            role = member_entry["role"]
             m_name, m_src, m_size, m_sha = _verify_file_entry(
                 member_entry, f"profiles.{profile_id}.members[{idx}]"
             )
             if m_name.lower() in seen_names:
                 raise SystemExit(f"speech-v2 profile {profile_id!r} duplicate filename {m_name!r}")
-            seen_roles.add(role)
             seen_names.add(m_name.lower())
             member_copies.append((m_name, m_src))
             runtime_members.append(
@@ -1107,14 +1159,16 @@ def verify_and_stage_speech_v2(
                     "sha256": m_sha,
                 }
             )
-        if seen_roles != speech_v2_wire.REQUIRED_MEMBER_ROLES:
-            raise SystemExit(f"speech-v2 profile {profile_id!r} missing required roles")
 
         notice_name, notice_src, _notice_size, _notice_sha = _verify_file_entry(
             p_entry.get("notice"), f"profiles.{profile_id}.notice"
         )
         if notice_name.lower() in seen_names:
             raise SystemExit(f"speech-v2 profile {profile_id!r} notice filename collision")
+
+        profile_window_ms = speech_v2_wire.duration_ms_ceil(max_window_samples, sample_rate)
+        if profile_window_ms > max_window_ms:
+            max_window_ms = profile_window_ms
 
         runtime_prof: dict[str, object] = {
             "enabled": True,
@@ -1133,12 +1187,41 @@ def verify_and_stage_speech_v2(
             (profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members)
         )
 
+    return VerifiedSpeechV2Manifest(
+        manifest_sha=manifest_sha,
+        pool_size=pool_size,
+        num_threads=num_threads,
+        max_queue=max_queue,
+        startup_timeout_s=startup_timeout_s,
+        request_timeout_s=request_timeout_s,
+        shutdown_timeout_s=shutdown_timeout_s,
+        worker_version=worker_version,
+        worker_binary=(w_name, w_src, w_size, w_sha),
+        ort_library=(o_name, o_src, o_size, o_sha),
+        verified_notices=tuple(verified_notices),
+        verified_profiles=tuple(verified_profiles),
+        max_window_ms=max_window_ms,
+    )
+
+
+def stage_verified_speech_v2(
+    tree: Path,
+    verified: VerifiedSpeechV2Manifest,
+    *,
+    repo: Path | None = None,
+) -> tuple[str, list[dict[str, object]], dict[str, object]]:
+    """Stage an already-verified speech-v2 manifest into the read-only rootfs."""
+    resolved_repo = REPO if repo is None else repo
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    import speech_v2_gateway_patch
+
     for rel_dir in ("opt/conf-proc", "opt/spp/speech-worker", "opt/spp/models/speech-v2", "etc/spp"):
         _assert_no_symlink_tree_path(tree, rel_dir)
 
-    head_rev = require_clean_repo(repo)
+    head_rev = require_clean_repo(resolved_repo)
     try:
-        patched_gw_bytes, gw_patch_record = speech_v2_gateway_patch.prepare_gateway_v2(tree, repo)
+        patched_gw_bytes, gw_patch_record = speech_v2_gateway_patch.prepare_gateway_v2(tree, resolved_repo)
     except ValueError as exc:
         raise SystemExit(
             f"speech-v2 gateway patch failed (review and rebase appliance/speech_v2_gateway_patch.py): {exc}"
@@ -1146,12 +1229,14 @@ def verify_and_stage_speech_v2(
 
     # Phase 2: All inputs verified; stage files into tree.
     origins: list[dict[str, object]] = []
+    w_name, w_src, w_size, w_sha = verified.worker_binary
+    o_name, o_src, o_size, o_sha = verified.ort_library
 
     # 1. Opt-in speech v2 runtime python modules (speech_v2_wire.py, asr_shim_v2.py)
     conf_proc_dir = tree / "opt/conf-proc"
     conf_proc_dir.mkdir(parents=True, exist_ok=True)
     before_v2_py = _inventory_files(tree)
-    copy_tracked_source(repo, conf_proc_dir, SPEECH_V2_RUNTIME_SOURCE)
+    copy_tracked_source(resolved_repo, conf_proc_dir, SPEECH_V2_RUNTIME_SOURCE)
     for rel in SPEECH_V2_RUNTIME_SOURCE:
         if not (conf_proc_dir / rel).is_file():
             raise SystemExit(f"speech-v2 tracked runtime file missing after copy: {rel}")
@@ -1160,7 +1245,7 @@ def verify_and_stage_speech_v2(
             "kind": "git",
             "name": "conf-proc-speech-v2",
             "version": head_rev[:12],
-            "sha256": manifest_sha,
+            "sha256": verified.manifest_sha,
             "revision": head_rev,
             "files": sorted(_inventory_files(tree) - before_v2_py),
         }
@@ -1190,14 +1275,14 @@ def verify_and_stage_speech_v2(
     (worker_dir / w_name).chmod(0o555)
     shutil.copyfile(o_src, worker_dir / o_name)
     (worker_dir / o_name).chmod(0o444)
-    for n_name, n_src in verified_notices:
+    for n_name, n_src in verified.verified_notices:
         shutil.copyfile(n_src, worker_dir / n_name)
         (worker_dir / n_name).chmod(0o444)
     origins.append(
         {
             "kind": "tree",
             "name": "speech-v2-worker",
-            "version": worker_version,
+            "version": verified.worker_version,
             "sha256": w_sha,
             "revision": "",
             "files": sorted(_inventory_files(tree) - before_worker),
@@ -1209,7 +1294,7 @@ def verify_and_stage_speech_v2(
     models_root = tree / "opt/spp/models/speech-v2"
     models_root.mkdir(parents=True, exist_ok=True)
     models_root.chmod(0o755)
-    for profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members in verified_profiles:
+    for profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members in verified.verified_profiles:
         prof_dir = models_root / profile_id
         prof_dir.mkdir(parents=True, exist_ok=True)
         prof_dir.chmod(0o755)
@@ -1246,12 +1331,12 @@ def verify_and_stage_speech_v2(
         "ort_library": f"/opt/spp/speech-worker/{o_name}",
         "ort_sha256": o_sha,
         "ort_size_bytes": o_size,
-        "pool_size": pool_size,
-        "num_threads": num_threads,
-        "max_queue": max_queue,
-        "startup_timeout_s": startup_timeout_s,
-        "request_timeout_s": request_timeout_s,
-        "shutdown_timeout_s": shutdown_timeout_s,
+        "pool_size": verified.pool_size,
+        "num_threads": verified.num_threads,
+        "max_queue": verified.max_queue,
+        "startup_timeout_s": verified.startup_timeout_s,
+        "request_timeout_s": verified.request_timeout_s,
+        "shutdown_timeout_s": verified.shutdown_timeout_s,
         "profiles": runtime_profiles,
     }
     cfg_path.write_text(canonical_dumps(runtime_cfg), encoding="utf-8")
@@ -1268,11 +1353,28 @@ def verify_and_stage_speech_v2(
     )
 
     meta = {
-        "speech_v2_manifest_sha256": manifest_sha,
+        "speech_v2_manifest_sha256": verified.manifest_sha,
         "speech_v2_profiles": sorted(runtime_profiles.keys()),
+        "speech_v2_max_window_ms": verified.max_window_ms,
         "speech_v2_gateway_patch": gw_patch_record,
     }
     return cfg_rel, origins, meta
+
+
+def verify_and_stage_speech_v2(
+    tree: Path,
+    manifest_path: Path,
+    workspace: Path,
+    *,
+    repo: Path | None = None,
+) -> tuple[str, list[dict[str, object]], dict[str, object]]:
+    """Verify pinned speech-v2 artifacts and stage them into the read-only rootfs.
+
+    Validates all manifest inputs, workspace files, repository cleanliness, and
+    the preimage-pinned gateway delta before writing any file into ``tree``.
+    """
+    verified = load_and_verify_speech_v2_manifest(manifest_path, workspace)
+    return stage_verified_speech_v2(tree, verified, repo=repo)
 
 
 def copy_tracked_source(repo: Path, dest: Path, allow: tuple[str, ...] = RUNTIME_SOURCE) -> None:
@@ -1306,6 +1408,7 @@ def assemble_serving_rootfs(
     paths: dict[str, Path],
     *,
     enable_audio_v2: bool = False,
+    audio_v2_max_window_ms: int | None = None,
     speech_v2_config: str | None = None,
 ) -> tuple[Path, list[dict[str, object]]]:
     tree = work / "rootfs-tree"
@@ -1506,7 +1609,11 @@ def assemble_serving_rootfs(
 
     # Base units & scripts
     (tree / "etc/systemd/system/spp-gateway.service").write_text(
-        unit_gateway(stage, enable_audio_v2=enable_audio_v2)
+        unit_gateway(
+            stage,
+            enable_audio_v2=enable_audio_v2,
+            audio_v2_max_window_ms=audio_v2_max_window_ms,
+        )
     )
     (tree / "etc/systemd/system/spp-asr.service").write_text(
         unit_asr(stage, speech_v2_config=speech_v2_config)
@@ -1710,20 +1817,27 @@ def assemble_rootfs_prod(
     speech_v2_manifest: Path | None = None,
     workspace: Path | None = None,
 ) -> tuple[Path, list[dict[str, object]], dict[str, object]]:
-    speech_v2_cfg_path = "/etc/spp/speech-v2-profiles.json" if speech_v2_manifest is not None else None
+    verified_v2: VerifiedSpeechV2Manifest | None = None
+    speech_v2_cfg_path: str | None = None
+    audio_v2_max_window_ms: int | None = None
+    if speech_v2_manifest is not None:
+        if workspace is None:
+            raise SystemExit("workspace is required when --speech-v2-manifest is provided")
+        verified_v2 = load_and_verify_speech_v2_manifest(speech_v2_manifest, workspace)
+        speech_v2_cfg_path = "/etc/spp/speech-v2-profiles.json"
+        audio_v2_max_window_ms = verified_v2.max_window_ms
     tree, origins = assemble_serving_rootfs(
         work,
         "prod",
         paths,
-        enable_audio_v2=speech_v2_manifest is not None,
+        enable_audio_v2=verified_v2 is not None,
+        audio_v2_max_window_ms=audio_v2_max_window_ms,
         speech_v2_config=speech_v2_cfg_path,
     )
     speech_v2_meta: dict[str, object] = {}
-    if speech_v2_manifest is not None:
-        if workspace is None:
-            raise SystemExit("workspace is required when --speech-v2-manifest is provided")
-        speech_v2_cfg_path, v2_origins, speech_v2_meta = verify_and_stage_speech_v2(
-            tree, speech_v2_manifest, workspace
+    if verified_v2 is not None:
+        speech_v2_cfg_path, v2_origins, speech_v2_meta = stage_verified_speech_v2(
+            tree, verified_v2, repo=REPO
         )
         origins.extend(v2_origins)
     if stage == "prodtrace":

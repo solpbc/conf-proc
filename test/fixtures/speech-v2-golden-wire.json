@@ -8,7 +8,7 @@
     "max_meta_part_bytes": 2048,
     "max_response_body_bytes": 4194304,
     "max_fragments_per_window": 4096,
-    "max_window_ms": 15000
+    "max_window_ms": 30000
   },
   "pinned_profile": {
     "profile_id": "indic-600m-ext2-r1-te",

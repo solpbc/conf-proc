@@ -66,6 +66,11 @@ GATEWAY_PATCH_BEFORE: Final = (
     "        help=\"route /v1/audio/* to this loopback upstream (enables the \"\n"
     "        \"per-request HTTP relay; omit for the single-upstream opaque tunnel)\",\n"
     "    )\n",
+    "    parser.add_argument(\"--print-collector-contract\", action=\"store_true\")\n",
+    "    if not args.collector_command:\n"
+    "        raise SystemExit(\"--collector-command is required\")\n"
+    "    if not args.entitlement_url:\n"
+    "        raise SystemExit(\"--entitlement-url is required\")\n",
     "            admission_timeout=args.admission_timeout_seconds,\n"
     "            tally=tally,\n"
     "            status_cache=status_cache,\n"
@@ -76,18 +81,35 @@ GATEWAY_PATCH_AFTER: Final = (
     "MAX_AUDIO_BODY_BYTES = 11 * 1024 * 1024\n"
     "# Mirrors asr_shim_v2.MAX_V2_REQUEST_BYTES and speech_v2_wire.MAX_V2_WINDOW_MS.\n"
     "MAX_AUDIO_V2_BODY_BYTES = 2 * 1024 * 1024\n"
+    "MAX_AUDIO_V2_WINDOW_MS = 30000\n"
     "MAX_AUDIO_V2_FALLBACK_MS = 15000\n",
-    "def _audio_duration(headers: dict[bytes, list[bytes]], max_ms: int = 330_000) -> int:\n"
+    "def _validate_audio_v2_max_window_ms(value: int) -> int:\n"
+    "    if type(value) is not int or not (1 <= value <= MAX_AUDIO_V2_WINDOW_MS):\n"
+    "        raise ValueError(\n"
+    "            f\"audio_v2_max_window_ms must be an integer in 1..={MAX_AUDIO_V2_WINDOW_MS}\"\n"
+    "        )\n"
+    "    return value\n"
+    "\n"
+    "\n"
+    "def _audio_duration(\n"
+    "    headers: dict[bytes, list[bytes]],\n"
+    "    max_ms: int = 330_000,\n"
+    "    *,\n"
+    "    min_ms: int = 0,\n"
+    "    fallback_ms: int | None = None,\n"
+    ") -> int:\n"
+    "    default_ms = max_ms if fallback_ms is None else fallback_ms\n"
     "    values = headers.get(b\"x-sol-audio-milliseconds\", [])\n"
     "    if len(values) == 1 and re.fullmatch(rb\"[0-9]{1,6}\", values[0]):\n"
     "        value = int(values[0])\n"
-    "        if value <= max_ms:\n"
+    "        if min_ms <= value <= max_ms:\n"
     "            return value\n"
-    "    return max_ms\n",
+    "    return default_ms\n",
     "    channel_started: float,\n"
     "    tally: ChatTally,\n"
     "    allowance: Allowance,\n"
     "    enable_audio_v2: bool = False,\n"
+    "    audio_v2_max_window_ms: int = MAX_AUDIO_V2_FALLBACK_MS,\n"
     ") -> None:\n",
     "        if (method, path) == (b\"POST\", b\"/v1/chat/completions\"):\n"
     "            target = default_upstream\n"
@@ -111,21 +133,40 @@ GATEWAY_PATCH_AFTER: Final = (
     "        if is_audio and body_length > audio_body_cap:\n"
     "            # Relay-level reject-before-read: the upstream is never opened,\n"
     "            # and the body is never forwarded.\n",
-    "        audio_max_ms = MAX_AUDIO_V2_FALLBACK_MS if is_audio_v2 else 330_000\n"
-    "        work_started, completed, status, duration_ms, walker = False, False, 0, audio_max_ms, None\n",
-    "                    duration_ms = _audio_duration(response_headers, max_ms=audio_max_ms)\n",
+    "        audio_max_ms = _validate_audio_v2_max_window_ms(audio_v2_max_window_ms) if is_audio_v2 else 330_000\n"
+    "        audio_fallback_ms = min(MAX_AUDIO_V2_FALLBACK_MS, audio_max_ms) if is_audio_v2 else 330_000\n"
+    "        audio_min_ms = 1 if is_audio_v2 else 0\n"
+    "        work_started, completed, status, duration_ms, walker = False, False, 0, audio_fallback_ms, None\n",
+    "                    duration_ms = _audio_duration(\n"
+    "                        response_headers,\n"
+    "                        max_ms=audio_max_ms,\n"
+    "                        min_ms=audio_min_ms,\n"
+    "                        fallback_ms=audio_fallback_ms,\n"
+    "                    )\n",
     "        admission_timeout: float = DEFAULT_ADMISSION_TIMEOUT_SECONDS,\n"
     "        tally: ChatTally | None = None,\n"
     "        status_cache: ProofCache | None = None,\n"
     "        enable_audio_v2: bool = False,\n"
+    "        audio_v2_max_window_ms: int | None = None,\n"
     "    ) -> None:\n",
+    "        if type(enable_audio_v2) is not bool:\n"
+    "            raise ValueError(\"enable_audio_v2 must be a boolean\")\n"
+    "        if audio_v2_max_window_ms is not None and not enable_audio_v2:\n"
+    "            raise ValueError(\"audio_v2_max_window_ms requires enable_audio_v2\")\n"
+    "        resolved_v2_max_ms = (\n"
+    "            MAX_AUDIO_V2_FALLBACK_MS\n"
+    "            if audio_v2_max_window_ms is None\n"
+    "            else _validate_audio_v2_max_window_ms(audio_v2_max_window_ms)\n"
+    "        )\n"
     "        self.socket_timeout = socket_timeout\n"
     "        self.audio_upstream = audio_upstream\n"
-    "        self.enable_audio_v2 = enable_audio_v2\n",
+    "        self.enable_audio_v2 = enable_audio_v2\n"
+    "        self.audio_v2_max_window_ms = resolved_v2_max_ms\n",
     "                channel_started,\n"
     "                self.server.tally,\n"
     "                self.server.allowance,\n"
     "                self.server.enable_audio_v2,\n"
+    "                self.server.audio_v2_max_window_ms,\n"
     "            )\n",
     "        help=\"route /v1/audio/* to this loopback upstream (enables the \"\n"
     "        \"per-request HTTP relay; omit for the single-upstream opaque tunnel)\",\n"
@@ -134,11 +175,31 @@ GATEWAY_PATCH_AFTER: Final = (
     "        \"--enable-audio-v2\",\n"
     "        action=\"store_true\",\n"
     "        help=\"opt-in: route POST /v2/audio/transcriptions to the audio upstream\",\n"
+    "    )\n"
+    "    parser.add_argument(\n"
+    "        \"--audio-v2-max-window-ms\",\n"
+    "        type=int,\n"
+    "        default=None,\n"
+    "        help=\"opt-in: maximum accepted /v2/audio/transcriptions duration in ms \"\n"
+    "        \"(1..=30000; default 15000; requires --enable-audio-v2)\",\n"
     "    )\n",
+    "    parser.add_argument(\"--print-collector-contract\", action=\"store_true\")\n",
+    "    if args.audio_v2_max_window_ms is not None and not args.enable_audio_v2:\n"
+    "        raise SystemExit(\"--audio-v2-max-window-ms requires --enable-audio-v2\")\n"
+    "    if args.audio_v2_max_window_ms is not None:\n"
+    "        try:\n"
+    "            _validate_audio_v2_max_window_ms(args.audio_v2_max_window_ms)\n"
+    "        except ValueError as exc:\n"
+    "            raise SystemExit(str(exc)) from None\n"
+    "    if not args.collector_command:\n"
+    "        raise SystemExit(\"--collector-command is required\")\n"
+    "    if not args.entitlement_url:\n"
+    "        raise SystemExit(\"--entitlement-url is required\")\n",
     "            admission_timeout=args.admission_timeout_seconds,\n"
     "            tally=tally,\n"
     "            status_cache=status_cache,\n"
     "            enable_audio_v2=args.enable_audio_v2,\n"
+    "            audio_v2_max_window_ms=args.audio_v2_max_window_ms,\n"
     "        ) as server:\n",
 )
 

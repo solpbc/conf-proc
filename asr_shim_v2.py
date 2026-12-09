@@ -26,7 +26,7 @@ from strict_wav import CANONICAL_SAMPLE_RATE
 
 LOG = asr_shim.LOG
 
-# canonical 15s v2 window WAV is ~480 KB; allow metadata + multipart framing
+# canonical 15s-30s v2 window WAV is ~480 KB-960 KB; allow metadata + multipart framing
 MAX_V2_REQUEST_BYTES = 2 * 1024 * 1024
 
 _V2_ERROR_OUTCOMES = {
@@ -126,6 +126,7 @@ class SpeechV2AsrHandler(asr_shim.AsrHandler):
             self._send_json(exc.status, speech_v2_wire.v2_error_payload(exc.reason, exc.message))
             return
 
+        duration_ms = (sample_count * 1000 + CANONICAL_SAMPLE_RATE - 1) // CANONICAL_SAMPLE_RATE
         try:
             response_bytes, decode_elapsed = v2_pool.submit(
                 meta,
@@ -139,11 +140,18 @@ class SpeechV2AsrHandler(asr_shim.AsrHandler):
                 self.close_connection = True
                 return
             metrics.record_outcome(_V2_ERROR_OUTCOMES.get(exc.status, "error"))
-            extra = {"Retry-After": exc.retry_after} if exc.retry_after else None
+            extra: dict[str, str] = {}
+            if exc.retry_after:
+                extra["Retry-After"] = exc.retry_after
+            if exc.status in (500, 504):
+                # Loopback-only duration evidence stripped by the gateway before
+                # replying to the client; ensures chargeable failures account
+                # actual validated PCM duration rather than an arbitrary cap.
+                extra["X-Sol-Audio-Milliseconds"] = str(duration_ms)
             self._send_json(
                 exc.status,
                 speech_v2_wire.v2_error_payload(exc.reason, exc.message),
-                extra_headers=extra,
+                extra_headers=extra or None,
             )
             return
 
@@ -151,7 +159,6 @@ class SpeechV2AsrHandler(asr_shim.AsrHandler):
         metrics.record_batch(1, decode_elapsed)
         metrics.record_outcome("ok")
         metrics.record_audio(audio_seconds, self.headers.get("x-sol-device"))
-        duration_ms = (sample_count * 1000 + CANONICAL_SAMPLE_RATE - 1) // CANONICAL_SAMPLE_RATE
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response_bytes)))

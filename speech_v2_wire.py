@@ -35,8 +35,9 @@ MAX_V2_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_V2_META_BYTES = 2048
 MAX_V2_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_V2_FRAGMENTS = 4096
-MAX_V2_WINDOW_MS = 15000
+MAX_V2_WINDOW_MS = 30000
 MAX_V2_WINDOW_SAMPLES = (CANONICAL_SAMPLE_RATE * MAX_V2_WINDOW_MS) // 1000
+INDIC_MAX_V2_WINDOW_SAMPLES = (CANONICAL_SAMPLE_RATE * 15000) // 1000
 
 SPCH_MAGIC = b"SPCH"
 SPCH_VERSION = 1
@@ -51,10 +52,72 @@ SPCH_MAX_HEADER_BYTES = 16 * 1024
 SPCH_MAX_BODY_BYTES = 4 * 1024 * 1024
 SPCH_MAX_REQUEST_BODY_BYTES = 20 * 1024 * 1024
 
+@dataclasses.dataclass(frozen=True)
+class AdapterRoleSpec:
+    required_roles: frozenset[str]
+    optional_roles: frozenset[str]
+    max_window_samples: int
+
+    @property
+    def allowed_roles(self) -> frozenset[str]:
+        return self.required_roles | self.optional_roles
+
+
 HELPER_PROTOCOL = "speech-worker-v1"
-ALLOWED_ADAPTERS = frozenset({"sherpa-nemo-ctc-v1"})
+ADAPTER_SPECS: dict[str, AdapterRoleSpec] = {
+    "sherpa-nemo-ctc-v1": AdapterRoleSpec(
+        required_roles=frozenset({"graph", "external_weights", "tokens"}),
+        optional_roles=frozenset(),
+        max_window_samples=INDIC_MAX_V2_WINDOW_SAMPLES,
+    ),
+    "sherpa-nemo-transducer-v1": AdapterRoleSpec(
+        required_roles=frozenset({"encoder_graph", "decoder_graph", "joiner_graph", "tokens"}),
+        optional_roles=frozenset({"external_weights"}),
+        max_window_samples=MAX_V2_WINDOW_SAMPLES,
+    ),
+    "sherpa-zipformer-transducer-v1": AdapterRoleSpec(
+        required_roles=frozenset({"encoder_graph", "decoder_graph", "joiner_graph", "tokens"}),
+        optional_roles=frozenset({"external_weights"}),
+        max_window_samples=MAX_V2_WINDOW_SAMPLES,
+    ),
+}
+ALLOWED_ADAPTERS = frozenset(ADAPTER_SPECS.keys())
 ALLOWED_PRECISIONS = frozenset({"word_interval", "token_interval", "token_onset", "window_only"})
-REQUIRED_MEMBER_ROLES = frozenset({"graph", "external_weights", "tokens"})
+
+
+def duration_ms_ceil(samples_len: int, sample_rate: int = CANONICAL_SAMPLE_RATE) -> int:
+    if not is_strict_int(samples_len) or samples_len < 1:
+        raise ValueError("samples_len must be a positive integer")
+    if not is_strict_int(sample_rate) or sample_rate < 1:
+        raise ValueError("sample_rate must be a positive integer")
+    return (samples_len * 1000 + sample_rate - 1) // sample_rate
+
+
+def adapter_role_spec(adapter: Any) -> AdapterRoleSpec:
+    if not isinstance(adapter, str) or adapter not in ADAPTER_SPECS:
+        raise ValueError("unsupported adapter")
+    return ADAPTER_SPECS[adapter]
+
+
+def validate_adapter_member_roles(adapter: str, roles: list[Any] | tuple[Any, ...]) -> None:
+    if not isinstance(roles, (list, tuple)):
+        raise ValueError("member roles must be an ordered sequence")
+    spec = adapter_role_spec(adapter)
+    min_count = len(spec.required_roles)
+    max_count = len(spec.allowed_roles)
+    if not (min_count <= len(roles) <= max_count):
+        if min_count == max_count:
+            raise ValueError(f"adapter {adapter} must declare exactly {min_count} members")
+        raise ValueError(f"adapter {adapter} must declare {min_count} to {max_count} members")
+    seen: set[str] = set()
+    for role in roles:
+        if not isinstance(role, str) or role not in spec.allowed_roles:
+            raise ValueError(f"invalid member role for {adapter}")
+        if role in seen:
+            raise ValueError(f"duplicate member role {role}")
+        seen.add(role)
+    if not spec.required_roles.issubset(seen):
+        raise ValueError(f"adapter {adapter} missing required member roles")
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -380,8 +443,8 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
         if entry.get("enabled") is not True:
             raise ValueError("disabled profiles must not appear in runtime config")
         adapter = entry.get("adapter")
-        if adapter not in ALLOWED_ADAPTERS:
-            raise ValueError("unsupported adapter")
+        spec = adapter_role_spec(adapter)
+        assert isinstance(adapter, str)
         precision = entry.get("precision")
         if precision not in ALLOWED_PRECISIONS:
             raise ValueError("unsupported precision")
@@ -403,7 +466,7 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
 
         sample_rate = _parse_bounded_int(entry.get("sample_rate"), "sample_rate", CANONICAL_SAMPLE_RATE, CANONICAL_SAMPLE_RATE)
         max_window_samples = _parse_bounded_int(
-            entry.get("max_window_samples"), "max_window_samples", 1, MAX_V2_WINDOW_SAMPLES
+            entry.get("max_window_samples"), "max_window_samples", 1, spec.max_window_samples
         )
         expected_vocab_size = entry.get("expected_vocab_size")
         if expected_vocab_size is not None:
@@ -415,20 +478,21 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
             )
 
         members_raw = entry.get("members")
-        if not isinstance(members_raw, list) or len(members_raw) != 3:
-            raise ValueError("profile must declare exactly 3 members")
-        seen_roles: set[str] = set()
+        if not isinstance(members_raw, list):
+            raise ValueError("profile members must be a list")
+        member_roles: list[Any] = []
         seen_names_lower: set[str] = set()
         members: list[ModelMemberSpec] = []
         for member in members_raw:
             if not isinstance(member, dict) or set(member.keys()) != MEMBER_KEYS:
                 raise ValueError("invalid member specification")
+            member_roles.append(member["role"])
+        validate_adapter_member_roles(adapter, member_roles)
+        for member in members_raw:
             role = member["role"]
             filename = member["filename"]
             size_bytes = _parse_bounded_int(member["size_bytes"], "size_bytes", 1, 1 << 34)
             sha256_hex = member["sha256"]
-            if role not in REQUIRED_MEMBER_ROLES or role in seen_roles:
-                raise ValueError("invalid or duplicate member role")
             if not is_safe_plain_name(filename):
                 raise ValueError("invalid member filename")
             if filename.lower() in seen_names_lower:
@@ -443,7 +507,6 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
             actual_size, actual_sha = _sha256_file_exact(member_path)
             if actual_size != size_bytes or actual_sha != sha256_hex:
                 raise ValueError("member size or sha256 mismatch")
-            seen_roles.add(role)
             seen_names_lower.add(filename.lower())
             members.append(
                 ModelMemberSpec(
@@ -453,8 +516,6 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
                     sha256=sha256_hex,
                 )
             )
-        if seen_roles != REQUIRED_MEMBER_ROLES:
-            raise ValueError("profile members must cover graph, external_weights, tokens")
 
         profiles[profile_id] = V2ProfileSpec(
             profile_id=profile_id,
@@ -862,6 +923,8 @@ class SpchV1Worker:
     def _validate_ready_response(self, ready: dict[str, Any]) -> None:
         if ready.get("protocol_version") != SPCH_VERSION:
             raise SpchProtocolError("ready protocol_version mismatch")
+        if ready.get("helper_protocol") != HELPER_PROTOCOL:
+            raise SpchProtocolError("ready helper_protocol mismatch")
         if ready.get("profile_id") != self.profile.profile_id:
             raise SpchProtocolError("ready profile_id mismatch")
         if ready.get("adapter") != self.profile.adapter:
@@ -883,6 +946,8 @@ class SpchV1Worker:
         member_digests = ready.get("member_digests")
         if not isinstance(member_digests, list):
             raise SpchProtocolError("ready member_digests missing")
+        if len(member_digests) != len(self.profile.members):
+            raise SpchProtocolError("ready member_digests length mismatch")
         expected = {
             (m.role, m.filename, m.size_bytes, m.sha256)
             for m in self.profile.members
@@ -1088,8 +1153,12 @@ class SpeechV2Pool:
             for profile_id, profile in self.profiles.items():
                 for slot in range(self.config.pool_size):
                     worker = SpchV1Worker(self.config, profile)
-                    worker.start()
-                    self._self_smoke(worker, profile)
+                    try:
+                        worker.start()
+                        self._self_smoke(worker, profile)
+                    except Exception:
+                        worker.kill_and_reap()
+                        raise
                     with self._lock:
                         self._workers[profile_id][slot] = worker
                         self._ready_slots[profile_id] += 1
@@ -1106,7 +1175,8 @@ class SpeechV2Pool:
             raise
 
     def _self_smoke(self, worker: SpchV1Worker, profile: V2ProfileSpec) -> None:
-        pcm = bytes(CANONICAL_SAMPLE_RATE * 2)  # 1.0 s silence
+        smoke_samples = min(CANONICAL_SAMPLE_RATE, profile.max_window_samples)
+        pcm = bytes(smoke_samples * 2)  # <= 1.0 s silence within profile window
         parsed_pcm, n_samples = parse_canonical_wav(build_canonical_wav(pcm))
         payload = worker.decode(
             parsed_pcm,
