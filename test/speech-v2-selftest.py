@@ -80,7 +80,7 @@ BASELINE_UNIT_GATEWAY_PROD_SHA256 = (
 BASELINE_UNIT_ASR_PROD_SHA256 = (
     "4e219bb19b2d4186540f57260c173012486866df5ee35d8e7a77f8aa5140c68d"
 )
-BASELINE_SMOKE_BASE = [
+BASELINE_SMOKE_BASE = (
     "bwrap",
     "--ro-bind",
     "/tmp/fake-tree",
@@ -107,33 +107,29 @@ BASELINE_SMOKE_BASE = [
     "PYTHONDONTWRITEBYTECODE=1",
     "HF_HUB_OFFLINE=1",
     "TRANSFORMERS_OFFLINE=1",
-]
-BASELINE_SMOKE_CHECKS = [
-    BASELINE_SMOKE_BASE
-    + [
+)
+BASELINE_SMOKE_TAILS = (
+    (
         "PYTHONPATH=/opt/asr-site-packages:/opt/conf-proc",
         "LD_LIBRARY_PATH=/opt/asr-libs",
         "/opt/asr-root/usr/bin/python3.10",
         "-c",
         "import _decimal, lhotse, nemo.collections.asr, asr_shim",
-    ],
-    BASELINE_SMOKE_BASE
-    + [
+    ),
+    (
         "PYTHONPATH=/opt/conf-proc:/opt/spp/pydeps",
         "/usr/bin/python3",
         "-c",
         "import OpenSSL, cryptography, ratls_gateway, ratls_status_proofs; ratls_status_proofs.Collateral()",
-    ],
-    BASELINE_SMOKE_BASE
-    + [
+    ),
+    (
         "PYTHONPATH=/opt/spp/collector-site",
         "SPP_NVIDIA_VERIFIER_SRC=/opt/spp/collector-site",
         "/usr/bin/python3",
         "-c",
         "import sys; sys.path.insert(0, '/opt/conf-proc'); import ratls_collector as c; c._vendor_import(); c._amd_verifier()",
-    ],
-    BASELINE_SMOKE_BASE
-    + [
+    ),
+    (
         "USER=root",
         "XDG_CACHE_HOME=/run/.cache",
         "HF_HOME=/run/hf",
@@ -143,8 +139,8 @@ BASELINE_SMOKE_CHECKS = [
         "/usr/bin/python3",
         "-c",
         "import sglang.launch_server",
-    ],
-]
+    ),
+)
 
 FAKE_WORKER_BODY = r'''
 import hashlib
@@ -1089,7 +1085,8 @@ class DefaultProdParityAndFour404SurfacesTest(unittest.TestCase):
 
         with mock.patch.object(spp_appliance.subprocess, "run", side_effect=fake_run):
             spp_appliance.smoke_imports(Path("/tmp/fake-tree"))
-        self.assertEqual(recorded_calls, BASELINE_SMOKE_CHECKS)
+        expected_smoke = [list(BASELINE_SMOKE_BASE) + list(tail) for tail in BASELINE_SMOKE_TAILS]
+        self.assertEqual(recorded_calls, expected_smoke)
 
         # Default build-id formula matches baseline identically for None and empty dict.
         rev = "4dbae896151c0616b04e0d4f31c1cef389f8504c"
