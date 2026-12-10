@@ -54,6 +54,7 @@ FIXTURE_PATH = ROOT / "test" / "fixtures" / "speech-v2-golden-wire.json"
 GOLDEN_FIXTURE = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 GOLDEN_TELUGU_EXCHANGE = GOLDEN_FIXTURE["golden_exchanges"]["telugu_decode_success"]
 GOLDEN_SILENCE_EXCHANGE = GOLDEN_FIXTURE["golden_exchanges"]["silence_window_success"]
+GOLDEN_TELUGU_F32LE_EXCHANGE = GOLDEN_FIXTURE["golden_exchanges"]["telugu_decode_f32le_success"]
 
 # Baseline production appliance staging invariants (pinned against reviewed baseline).
 BASELINE_RUNTIME_SOURCE = (
@@ -391,6 +392,10 @@ def main():
                 {"request_id": hdr["request_id"], "code": "bad_request", "retryable": False, "message": "sha mismatch"},
             )
             return 1
+        dump_audio_path = prof_ctrl.get("dump_last_audio_path")
+        if dump_audio_path:
+            with open(dump_audio_path, "wb") as df:
+                df.write(body)
 
         if actual_sha == tone_f32_sha:
             # Mirror skip_serializing_if = "Option::is_none" by omitting null confidence
@@ -448,7 +453,12 @@ def golden_silence_pcm() -> bytes:
 
 
 def build_v2_multipart(
-    meta: dict | bytes, wav_bytes: bytes, *, extra_fields: dict[str, bytes] | None = None
+    meta: dict | bytes,
+    audio_bytes: bytes,
+    *,
+    extra_fields: dict[str, bytes] | None = None,
+    filename: str = "audio.wav",
+    file_content_type: str = "audio/wav",
 ) -> bytes:
     meta_bytes = meta if isinstance(meta, bytes) else json.dumps(meta).encode("utf-8")
     parts = [
@@ -459,10 +469,10 @@ def build_v2_multipart(
         + meta_bytes
         + b"\r\n",
         (
-            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
-            f"Content-Type: audio/wav\r\n\r\n"
+            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {file_content_type}\r\n\r\n"
         ).encode("ascii")
-        + wav_bytes
+        + audio_bytes
         + b"\r\n",
     ]
     for name, value in (extra_fields or {}).items():
@@ -472,6 +482,27 @@ def build_v2_multipart(
             + b"\r\n"
         )
     return b"".join(parts) + f"--{BOUNDARY}--\r\n".encode("ascii")
+
+
+def make_f32le_meta(
+    f32le: bytes,
+    *,
+    profile_id: str = "indic-600m-ext2-r1-te",
+    req_id: str = "0123456789abcdef0123456789abcdef",
+    **overrides,
+) -> dict:
+    meta = {
+        "protocol_version": 2,
+        "request_id": req_id,
+        "profile_id": profile_id,
+        "sample_rate": 16000,
+        "samples_len": len(f32le) // 4,
+        "expected_precision": "token_onset",
+        "audio_sha256": hashlib.sha256(f32le).hexdigest(),
+        "sample_format": speech_v2_wire.SAMPLE_FORMAT_PCM_F32LE,
+    }
+    meta.update(overrides)
+    return meta
 
 
 def build_v1_multipart(wav_bytes: bytes) -> bytes:
@@ -3623,6 +3654,377 @@ class MixedRelayDurationAccountingTest(unittest.TestCase):
                 parsed = staged_gw_mod.build_parser().parse_args(shlex.split(exec_line)[2:])
                 self.assertTrue(parsed.enable_audio_v2)
                 self.assertEqual(parsed.audio_v2_max_window_ms, expected_ms)
+
+
+class SpeechV2LosslessF32LeTest(unittest.TestCase):
+    """Backward-compatible opt-in pcm_f32le wire validation, exact worker delivery, and relay accounting."""
+
+    _stage_tmp: tempfile.TemporaryDirectory
+    _staged_gw_v2 = None
+    _staged_shim_v2 = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._stage_tmp = tempfile.TemporaryDirectory(dir="/var/tmp", prefix="speech-v2-f32le-stage-")
+        tree, *_ = stage_opt_in_tree(Path(cls._stage_tmp.name))
+        cls._staged_gw_v2 = load_module_from_path(
+            "staged_ratls_gateway_v2_f32le", tree / "opt/conf-proc/ratls_gateway_v2.py"
+        )
+        cls._staged_shim_v2 = load_module_from_path(
+            "staged_asr_shim_v2_f32le", tree / "opt/conf-proc/asr_shim_v2.py"
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._stage_tmp.cleanup()
+
+    def test_golden_f32le_explicit_pcm16_exact_worker_bytes_and_negatives(self) -> None:
+        env = FakeV2Environment(max_queue=2, request_timeout_s=2.0, startup_timeout_s=2.0)
+        cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+        pool = speech_v2_wire.SpeechV2Pool(cfg)
+        pool.start_and_verify()
+        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, v2_pool=pool)
+        port = shim.server_address[1]
+        t = threading.Thread(target=shim.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(shim.worker.ready.wait(10.0))
+
+            def _post_v2(body: bytes) -> tuple[int, dict[str, str], bytes]:
+                return http_request(
+                    port,
+                    "POST",
+                    "/v2/audio/transcriptions",
+                    body=body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"},
+                )
+
+            # 1. Capture shim logs across 200 and 400 pcm_f32le traffic to enforce content-free logging.
+            log_records: list[str] = []
+
+            class _ListLogHandler(logging.Handler):
+                def emit(self, record: logging.LogRecord) -> None:
+                    log_records.append(self.format(record))
+
+            log_handler = _ListLogHandler()
+            log_handler.setLevel(logging.DEBUG)
+            shim_logger = self._staged_shim_v2.LOG
+            prev_level = shim_logger.level
+            shim_logger.setLevel(logging.DEBUG)
+            shim_logger.addHandler(log_handler)
+            try:
+                # 1a. Golden pcm_f32le exchange (8-key req -> 10-key resp, exact worker input match).
+                tone_pcm = golden_tone_pcm()
+                tone_wav = build_canonical_wav(tone_pcm)
+                tone_f32 = speech_v2_wire.pcm16le_to_f32le(tone_pcm)
+                dump_path = env.root / "worker_rx.f32le"
+                env.set_control(dump_last_audio_path=str(dump_path))
+
+                # Confirm pre-validated fast path avoids a redundant second 480k-float finiteness
+                # scan inside SpeechV2Pool._worker_loop after validate_f32le_audio already checked it.
+                finite_calls = 0
+                orig_all_finite = speech_v2_wire._all_f32le_finite
+
+                def _counting_all_finite(raw: bytes) -> bool:
+                    nonlocal finite_calls
+                    finite_calls += 1
+                    return orig_all_finite(raw)
+
+                with mock.patch.object(speech_v2_wire, "_all_f32le_finite", side_effect=_counting_all_finite):
+                    st, hdrs, body = _post_v2(
+                        build_v2_multipart(
+                            GOLDEN_TELUGU_F32LE_EXCHANGE["request_meta"],
+                            tone_f32,
+                            filename="audio.f32le",
+                            file_content_type="application/octet-stream",
+                        )
+                    )
+                self.assertEqual(finite_calls, 1)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs["x-sol-audio-milliseconds"], "1000")
+                self.assertEqual(json.loads(body.decode("utf-8")), GOLDEN_TELUGU_F32LE_EXCHANGE["response"]["json"])
+                self.assertEqual(dump_path.read_bytes(), tone_f32)
+
+                # 2. Explicit sample_format="pcm16_wav" echoes sample_format (10-key resp), while omitted stays 9-key.
+                explicit_pcm_meta = make_meta(tone_pcm, sample_format=speech_v2_wire.SAMPLE_FORMAT_PCM16_WAV)
+                st, hdrs, body = _post_v2(build_v2_multipart(explicit_pcm_meta, tone_wav))
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs["x-sol-audio-milliseconds"], "1000")
+                parsed_explicit = json.loads(body.decode("utf-8"))
+                self.assertEqual(set(parsed_explicit.keys()), set(GOLDEN_TELUGU_EXCHANGE["response"]["json"].keys()) | {"sample_format"})
+                self.assertEqual(parsed_explicit["sample_format"], "pcm16_wav")
+                self.assertEqual(parsed_explicit["audio_sha256"], explicit_pcm_meta["audio_sha256"])
+
+                st, _, legacy_body = _post_v2(build_v2_multipart(GOLDEN_TELUGU_EXCHANGE["request_meta"], tone_wav))
+                self.assertEqual(st, 200)
+                parsed_legacy = json.loads(legacy_body.decode("utf-8"))
+                self.assertNotIn("sample_format", parsed_legacy)
+                self.assertEqual(parsed_legacy, GOLDEN_TELUGU_EXCHANGE["response"]["json"])
+
+                # 3. Continuous non-PCM16 resampled values, overshoot (>1.0 / <-1.0), -0.0, subnormals, max finite
+                #    survive bit-for-bit identically into SPCH v1 worker stdin.
+                edge_samples = [
+                    0.0,
+                    -0.0,
+                    0.12345679,
+                    -0.8765432,
+                    1.00104,
+                    -1.00104,
+                    struct.unpack("<f", struct.pack("<I", 0x00000001))[0],  # min positive subnormal
+                    struct.unpack("<f", struct.pack("<I", 0x80000001))[0],  # min negative subnormal
+                    struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0],  # max finite positive
+                    struct.unpack("<f", struct.pack("<I", 0xFF7FFFFF))[0],  # max finite negative
+                ] + [0.0] * 15_990
+                edge_f32 = struct.pack(f"<{len(edge_samples)}f", *edge_samples)
+                edge_meta = make_f32le_meta(edge_f32, req_id="11111111111111111111111111111111")
+                st, hdrs, body = _post_v2(
+                    build_v2_multipart(
+                        edge_meta,
+                        edge_f32,
+                        filename="audio.f32le",
+                        file_content_type="application/octet-stream",
+                    )
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs["x-sol-audio-milliseconds"], "1000")
+                parsed_edge = json.loads(body.decode("utf-8"))
+                self.assertEqual(parsed_edge["sample_format"], "pcm_f32le")
+                self.assertEqual(parsed_edge["audio_sha256"], edge_meta["audio_sha256"])
+                self.assertEqual(dump_path.read_bytes(), edge_f32)
+
+                # 4. Exact 15s (240,000 samples = 960,000 B) pcm_f32le window succeeds within MAX_V2_REQUEST_BYTES.
+                full_15s_f32 = struct.pack("<f", 0.33333334) * 240_000
+                full_15s_body = build_v2_multipart(
+                    make_f32le_meta(full_15s_f32, req_id="22222222222222222222222222222222"),
+                    full_15s_f32,
+                    filename="audio.f32le",
+                    file_content_type="application/octet-stream",
+                )
+                self.assertLess(len(full_15s_body), speech_v2_wire.MAX_V2_REQUEST_BYTES)
+                st, hdrs, _ = _post_v2(full_15s_body)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs["x-sol-audio-milliseconds"], "15000")
+                self.assertEqual(hashlib.sha256(dump_path.read_bytes()).hexdigest(), hashlib.sha256(full_15s_f32).hexdigest())
+
+                # 5. Exhaustive negative matrix (zero worker calls admitted for rejected requests).
+                completed_before = pool.qualification_stats()["completed"]
+                valid_nan_q = struct.pack("<I", 0x7FC00000)
+                valid_nan_s = struct.pack("<I", 0x7F800001)
+                valid_nan_neg = struct.pack("<I", 0xFFC00001)
+                valid_pinf = struct.pack("<I", 0x7F800000)
+                valid_ninf = struct.pack("<I", 0xFF800000)
+                tail_nan = struct.pack("<f", 0.25) * 15_999 + valid_nan_q
+                over_15s_f32 = bytes(240_001 * 4)
+
+                neg_cases: list[tuple[dict, bytes, str]] = [
+                    # Unsupported string sample_format values
+                    (make_f32le_meta(edge_f32, sample_format="pcm24"), edge_f32, "sample_format_unsupported"),
+                    (make_f32le_meta(edge_f32, sample_format="wav_f32"), edge_f32, "sample_format_unsupported"),
+                    (make_f32le_meta(edge_f32, sample_format=""), edge_f32, "sample_format_unsupported"),
+                    (make_f32le_meta(edge_f32, sample_format="PCM_F32LE"), edge_f32, "sample_format_unsupported"),
+                    # Non-string sample_format values
+                    (make_f32le_meta(edge_f32, sample_format=None), edge_f32, "invalid_meta"),
+                    (make_f32le_meta(edge_f32, sample_format=1), edge_f32, "invalid_meta"),
+                    (make_f32le_meta(edge_f32, sample_format=True), edge_f32, "invalid_meta"),
+                    (make_f32le_meta(edge_f32, sample_format=["pcm_f32le"]), edge_f32, "invalid_meta"),
+                    # Empty / non-multiple-of-4 byte lengths
+                    (make_f32le_meta(edge_f32, samples_len=1), b"", "invalid_audio"),
+                    (make_f32le_meta(edge_f32, samples_len=1), b"\x00", "invalid_audio"),
+                    (make_f32le_meta(edge_f32, samples_len=1), b"\x00\x00\x00", "invalid_audio"),
+                    (make_f32le_meta(edge_f32, samples_len=1), b"\x00\x00\x00\x00\x00", "invalid_audio"),
+                    # Sample count / window cap mismatches
+                    (make_f32le_meta(edge_f32, samples_len=len(edge_samples) - 1), edge_f32, "samples_len_mismatch"),
+                    (make_f32le_meta(over_15s_f32), over_15s_f32, "audio_window_too_long"),
+                    (make_f32le_meta(over_15s_f32, samples_len=240_000), over_15s_f32, "audio_window_too_long"),
+                    # Digest mismatch MUST fire before finiteness check
+                    (make_f32le_meta(valid_nan_q, audio_sha256="0" * 64), valid_nan_q, "audio_digest_mismatch"),
+                    # Validly-hashed non-finite floats rejected at intake
+                    (make_f32le_meta(valid_nan_q), valid_nan_q, "invalid_audio"),
+                    (make_f32le_meta(valid_nan_s), valid_nan_s, "invalid_audio"),
+                    (make_f32le_meta(valid_nan_neg), valid_nan_neg, "invalid_audio"),
+                    (make_f32le_meta(valid_pinf), valid_pinf, "invalid_audio"),
+                    (make_f32le_meta(valid_ninf), valid_ninf, "invalid_audio"),
+                    (make_f32le_meta(tail_nan), tail_nan, "invalid_audio"),
+                    # Cross-format confusion rejected unambiguously
+                    (make_meta(tone_pcm), tone_f32, "invalid_audio"),
+                    (make_meta(tone_pcm, sample_format="pcm16_wav"), tone_f32, "invalid_audio"),
+                    (make_meta(tone_pcm, sample_format="pcm_f32le"), tone_wav, "samples_len_mismatch"),
+                    (
+                        make_meta(tone_pcm, sample_format="pcm_f32le", samples_len=len(tone_wav) // 4),
+                        tone_wav,
+                        "audio_digest_mismatch",
+                    ),
+                ]
+                for meta, payload, expected_reason in neg_cases:
+                    st, _, resp = _post_v2(
+                        build_v2_multipart(
+                            meta,
+                            payload,
+                            filename="audio.f32le",
+                            file_content_type="application/octet-stream",
+                        )
+                    )
+                    self.assertEqual(st, 400, f"expected 400 {expected_reason}, got {st} {resp}")
+                    self.assertEqual(json.loads(resp)["reason"], expected_reason)
+
+                self.assertEqual(pool.qualification_stats()["completed"], completed_before)
+
+                # 6. Direct SpchV1Worker.decode defense-in-depth rejects empty / non-finite / bad-len / bad-format.
+                worker = speech_v2_wire.SpchV1Worker(cfg, cfg.profiles["indic-600m-ext2-r1-te"])
+                with self.assertRaises(ValueError):
+                    worker.decode(b"", 0, timeout_s=1.0, sample_format="pcm_f32le")
+                with self.assertRaises(ValueError):
+                    worker.decode(b"", -1, timeout_s=1.0, sample_format="pcm_f32le")
+                with self.assertRaises(ValueError):
+                    worker.decode(valid_nan_q, 1, timeout_s=1.0, sample_format="pcm_f32le")
+                with self.assertRaises(ValueError):
+                    worker.decode(edge_f32, len(edge_samples) + 1, timeout_s=1.0, sample_format="pcm_f32le")
+                with self.assertRaises(ValueError):
+                    worker.decode(edge_f32, len(edge_samples), timeout_s=1.0, sample_format="pcm24")
+                with self.assertRaises(ValueError):
+                    worker.decode(
+                        edge_f32,
+                        len(edge_samples),
+                        timeout_s=1.0,
+                        sample_format="pcm_f32le",
+                        verified_f32le_sha256="not-a-sha256",
+                    )
+
+                # 7. Closed /metrics allowlist & non-derivability: exact metric names, allowed outcome labels,
+                #    and combined aggregate ok/rejected counts with zero format breakdown.
+                mst, _, mbody = http_request(port, "GET", "/metrics")
+                self.assertEqual(mst, 200)
+                mtxt = mbody.decode("utf-8")
+                allowed_metric_names = {
+                    "spp_asr_requests_total",
+                    "spp_asr_audio_seconds_total",
+                    "spp_asr_device_audio_seconds_total",
+                    "spp_asr_batches_total",
+                    "spp_asr_batched_requests_total",
+                    "spp_asr_inference_seconds_total",
+                    "spp_asr_queue_depth",
+                    "spp_asr_ready",
+                }
+                allowed_outcomes = {"ok", "rejected", "too_large", "backpressure", "not_ready", "timeout", "error"}
+                outcome_counts: dict[str, int] = {}
+                for line in mtxt.splitlines():
+                    if not line or line.startswith("#"):
+                        continue
+                    series, raw_val = line.split(" ", 1)
+                    if "{" in series:
+                        name, label_part = series.split("{", 1)
+                        self.assertTrue(label_part.endswith("}"), line)
+                        label_body = label_part[:-1]
+                        self.assertIn(name, allowed_metric_names, line)
+                        if name == "spp_asr_requests_total":
+                            self.assertTrue(label_body.startswith('outcome="') and label_body.endswith('"'), line)
+                            outcome = label_body[len('outcome="'):-1]
+                            self.assertIn(outcome, allowed_outcomes, line)
+                            outcome_counts[outcome] = int(raw_val)
+                        else:
+                            self.assertEqual(name, "spp_asr_device_audio_seconds_total", line)
+                    else:
+                        self.assertIn(series, allowed_metric_names, line)
+                # 5 successful v2 requests (3 pcm_f32le + 2 pcm16_wav) aggregated indistinguishably in outcome="ok".
+                self.assertEqual(outcome_counts.get("ok"), 5)
+                self.assertEqual(outcome_counts.get("rejected"), len(neg_cases))
+                mtxt_lower = mtxt.lower()
+                for banned in ("sample_format", "pcm_f32le", "pcm16_wav", "f32le", "indic", "telugu"):
+                    self.assertNotIn(banned, mtxt_lower)
+            finally:
+                shim_logger.removeHandler(log_handler)
+                shim_logger.setLevel(prev_level)
+
+            # 8. Captured shim logs (from 400 rejections) carry zero format, reason, or language leakage.
+            self.assertEqual(len(log_records), len(neg_cases))
+            for entry in log_records:
+                lower = entry.lower()
+                for banned in ("sample_format", "pcm_f32le", "pcm16_wav", "f32le", "indic", "telugu", "unsupported"):
+                    self.assertNotIn(banned, lower, f"leaked token in shim log: {entry!r}")
+        finally:
+            shim.shutdown()
+            shim.server_close()
+            t.join(timeout=5.0)
+            env.cleanup()
+
+    def test_f32le_30s_within_2mib_and_relay_duration_accounting_parity(self) -> None:
+        env = FakeMultiProfileV2Environment(max_queue=1, request_timeout_s=1.0, startup_timeout_s=3.0)
+        cfg = speech_v2_wire.load_v2_profiles_config(env.config_path)
+        pool = speech_v2_wire.SpeechV2Pool(cfg)
+        pool.start_and_verify()
+        shim = self._staged_shim_v2.create_server(("127.0.0.1", 0), StubV1Transcriber, request_timeout_s=1.0, v2_pool=pool)
+        shim_port = shim.server_address[1]
+        shim_t = threading.Thread(target=shim.serve_forever, daemon=True)
+        shim_t.start()
+        auth = FakeAuthorizer(gw_mod=self._staged_gw_v2)
+        gw, gw_t = start_inprocess_gateway(
+            self._staged_gw_v2, shim_port, enable_audio_v2=True, audio_v2_max_window_ms=30000, authorizer=auth
+        )
+        try:
+            self.assertTrue(shim.worker.ready.wait(10.0))
+            conn, raw = open_ratls_client(gw.server_address[1])
+            try:
+                expected = 0
+                # 15s Indic (240k samples = 960,000 B) and 30s Thai/Mandarin (480k samples = 1,920,000 B <= 2 MiB)
+                for pid, n_samples, ms in (
+                    ("indic-600m-ext2-r1-te", 240_000, 15000),
+                    ("pathumma-0.6b-ext2-r1-th", 480_000, 30000),
+                    ("x-asr-zh-en-ext2-r1-zh-hans", 480_000, 30000),
+                ):
+                    f32 = struct.pack("<f", 0.12345679) * n_samples
+                    body = build_v2_multipart(
+                        make_f32le_meta(f32, profile_id=pid),
+                        f32,
+                        filename="audio.f32le",
+                        file_content_type="application/octet-stream",
+                    )
+                    self.assertLess(len(body), speech_v2_wire.MAX_V2_REQUEST_BYTES)
+                    st, hdrs, resp_bytes = send_tls_post(conn, "/v2/audio/transcriptions", body)
+                    self.assertEqual(st, 200)
+                    self.assertNotIn("x-sol-audio-milliseconds", hdrs)
+                    resp_obj = json.loads(resp_bytes.decode("utf-8"))
+                    self.assertEqual(resp_obj["sample_format"], "pcm_f32le")
+                    self.assertEqual(resp_obj["samples_len"], n_samples)
+                    expected += allowance_mod.audio_units(ms, auth.policy)
+                    self.assertEqual(allowance_used(gw), expected)
+
+                # Chargeable 500 on 22.5s pcm_f32le charges actual 22,500 ms (identical to pcm16_wav).
+                f32_225 = struct.pack("<f", -0.12345679) * 360_000
+                env.set_control(profiles={"x-asr-zh-en-ext2-r1-zh-hans": {"mode": "crash_decode"}})
+                st_500, hdrs_500, _ = send_tls_post(
+                    conn,
+                    "/v2/audio/transcriptions",
+                    build_v2_multipart(
+                        make_f32le_meta(f32_225, profile_id="x-asr-zh-en-ext2-r1-zh-hans"),
+                        f32_225,
+                        filename="audio.f32le",
+                        file_content_type="application/octet-stream",
+                    ),
+                )
+                self.assertEqual(st_500, 500)
+                self.assertNotIn("x-sol-audio-milliseconds", hdrs_500)
+                expected += allowance_mod.audio_units(22500, auth.policy)
+                self.assertEqual(allowance_used(gw), expected)
+
+                # /v1/audio/transcriptions still succeeds on the same RA-TLS channel.
+                tone_wav = build_canonical_wav(golden_tone_pcm())
+                st_v1, hdrs_v1, body_v1 = send_tls_post(conn, "/v1/audio/transcriptions", build_v1_multipart(tone_wav))
+                self.assertEqual(st_v1, 200)
+                self.assertNotIn("x-sol-audio-milliseconds", hdrs_v1)
+                self.assertEqual(json.loads(body_v1)["text"], "parakeet stub.")
+                expected += allowance_mod.audio_units(1000, auth.policy)
+                self.assertEqual(allowance_used(gw), expected)
+            finally:
+                conn.close()
+                raw.close()
+        finally:
+            gw.shutdown()
+            gw.server_close()
+            gw_t.join(timeout=5.0)
+            shim.shutdown()
+            shim.server_close()
+            shim_t.join(timeout=5.0)
+            env.cleanup()
 
 
 if __name__ == "__main__":

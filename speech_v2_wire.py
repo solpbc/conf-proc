@@ -134,6 +134,11 @@ META_KEYS = frozenset(
         "audio_sha256",
     }
 )
+SAMPLE_FORMAT_PCM16_WAV = "pcm16_wav"
+SAMPLE_FORMAT_PCM_F32LE = "pcm_f32le"
+ALLOWED_SAMPLE_FORMATS = frozenset({SAMPLE_FORMAT_PCM16_WAV, SAMPLE_FORMAT_PCM_F32LE})
+META_OPTIONAL_KEYS = frozenset({"sample_format"})
+META_ALLOWED_KEYS = META_KEYS | META_OPTIONAL_KEYS
 FRAGMENT_REQUIRED_KEYS = frozenset({"join", "start_sample", "end_sample"})
 FRAGMENT_KEYS = frozenset({"join", "start_sample", "end_sample", "confidence"})
 CONFIG_KEYS = frozenset(
@@ -346,6 +351,9 @@ class V2RequestMeta:
     samples_len: int
     expected_precision: str
     audio_sha256: str
+    sample_format: str = SAMPLE_FORMAT_PCM16_WAV
+    sample_format_explicit: bool = False
+    audio_prevalidated: bool = dataclasses.field(default=False, repr=False, compare=False)
 
 
 def _parse_bounded_float(value: Any, name: str, minimum: float, maximum: float) -> float:
@@ -547,6 +555,43 @@ def load_v2_profiles_config(config_path: str | Path) -> V2ProfilesConfig:
     )
 
 
+def _all_f32le_finite(raw: bytes) -> bool:
+    if len(raw) % 4 != 0:
+        return False
+    if sys.byteorder == "little":
+        view = memoryview(raw).cast("f")
+        try:
+            return all(map(math.isfinite, view))
+        finally:
+            view.release()
+    samples = array.array("f")
+    samples.frombytes(raw)
+    samples.byteswap()
+    return all(map(math.isfinite, samples))
+
+
+def validate_f32le_audio(
+    raw: bytes,
+    *,
+    max_window_samples: int,
+    expected_samples_len: int,
+    expected_sha256: str,
+) -> tuple[bytes, int]:
+    """Validate packed little-endian finite IEEE-754 float32 mono audio bytes."""
+    if not raw or len(raw) % 4 != 0:
+        raise V2RequestReject(400, "invalid_audio", "invalid float32 audio payload")
+    n_samples = len(raw) // 4
+    if n_samples > max_window_samples:
+        raise V2RequestReject(400, "audio_window_too_long", "audio window exceeds profile maximum samples")
+    if n_samples != expected_samples_len:
+        raise V2RequestReject(400, "samples_len_mismatch", "audio sample count does not match metadata")
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise V2RequestReject(400, "audio_digest_mismatch", "audio payload digest does not match metadata")
+    if not _all_f32le_finite(raw):
+        raise V2RequestReject(400, "invalid_audio", "audio payload contains non-finite samples")
+    return raw, n_samples
+
+
 def validate_v2_request(
     fields: dict[str, bytes],
     profiles: dict[str, V2ProfileSpec],
@@ -563,7 +608,10 @@ def validate_v2_request(
     except (UnicodeDecodeError, ValueError):
         raise V2RequestReject(400, "invalid_meta", "meta part is not valid JSON")
 
-    if not isinstance(meta_obj, dict) or set(meta_obj.keys()) != META_KEYS:
+    if not isinstance(meta_obj, dict):
+        raise V2RequestReject(400, "invalid_meta", "meta keys do not match contract")
+    meta_keys = set(meta_obj.keys())
+    if not (META_KEYS <= meta_keys <= META_ALLOWED_KEYS):
         raise V2RequestReject(400, "invalid_meta", "meta keys do not match contract")
 
     protocol_version = meta_obj["protocol_version"]
@@ -592,6 +640,18 @@ def validate_v2_request(
     if not isinstance(audio_sha256, str) or not HEX64_RE.match(audio_sha256):
         raise V2RequestReject(400, "invalid_meta", "invalid audio_sha256")
 
+    if "sample_format" in meta_obj:
+        sample_format_explicit = True
+        raw_sample_format = meta_obj["sample_format"]
+        if not isinstance(raw_sample_format, str):
+            raise V2RequestReject(400, "invalid_meta", "invalid sample_format")
+        if raw_sample_format not in ALLOWED_SAMPLE_FORMATS:
+            raise V2RequestReject(400, "sample_format_unsupported", "unsupported audio sample format")
+        sample_format = raw_sample_format
+    else:
+        sample_format_explicit = False
+        sample_format = SAMPLE_FORMAT_PCM16_WAV
+
     profile = profiles.get(profile_id)
     if profile is None:
         raise V2RequestReject(400, "profile_not_supported", "requested speech profile is not enabled")
@@ -602,17 +662,25 @@ def validate_v2_request(
     if samples_len > profile.max_window_samples:
         raise V2RequestReject(400, "audio_window_too_long", "audio window exceeds profile maximum samples")
 
-    try:
-        pcm_data, n_samples = parse_canonical_wav(fields["file"])
-    except WavReject:
-        raise V2RequestReject(400, "invalid_audio", "unsupported audio format")
+    if sample_format == SAMPLE_FORMAT_PCM16_WAV:
+        try:
+            audio_data, n_samples = parse_canonical_wav(fields["file"])
+        except WavReject:
+            raise V2RequestReject(400, "invalid_audio", "unsupported audio format")
 
-    if n_samples > profile.max_window_samples:
-        raise V2RequestReject(400, "audio_window_too_long", "audio window exceeds profile maximum samples")
-    if n_samples != samples_len:
-        raise V2RequestReject(400, "samples_len_mismatch", "audio sample count does not match metadata")
-    if hashlib.sha256(pcm_data).hexdigest() != audio_sha256:
-        raise V2RequestReject(400, "audio_digest_mismatch", "audio payload digest does not match metadata")
+        if n_samples > profile.max_window_samples:
+            raise V2RequestReject(400, "audio_window_too_long", "audio window exceeds profile maximum samples")
+        if n_samples != samples_len:
+            raise V2RequestReject(400, "samples_len_mismatch", "audio sample count does not match metadata")
+        if hashlib.sha256(audio_data).hexdigest() != audio_sha256:
+            raise V2RequestReject(400, "audio_digest_mismatch", "audio payload digest does not match metadata")
+    else:
+        audio_data, n_samples = validate_f32le_audio(
+            fields["file"],
+            max_window_samples=profile.max_window_samples,
+            expected_samples_len=samples_len,
+            expected_sha256=audio_sha256,
+        )
 
     meta = V2RequestMeta(
         protocol_version=protocol_version,
@@ -622,8 +690,11 @@ def validate_v2_request(
         samples_len=samples_len,
         expected_precision=expected_precision,
         audio_sha256=audio_sha256,
+        sample_format=sample_format,
+        sample_format_explicit=sample_format_explicit,
+        audio_prevalidated=(sample_format == SAMPLE_FORMAT_PCM_F32LE),
     )
-    return meta, profile, pcm_data, n_samples
+    return meta, profile, audio_data, n_samples
 
 
 def pcm16le_to_f32le(pcm_data: bytes) -> bytes:
@@ -716,13 +787,13 @@ def build_v2_response_bytes(
     profile: V2ProfileSpec,
     payload: Any,
 ) -> bytes:
-    """Validate worker DecodePayload and serialize the exact 9-key HTTP 200 JSON."""
+    """Validate worker DecodePayload and serialize the exact 9-key (legacy) or 10-key HTTP 200 JSON."""
     text, fragments = validate_decode_payload(
         payload,
         expected_precision=profile.precision,
         samples_len=meta.samples_len,
     )
-    response_obj = {
+    response_obj: dict[str, Any] = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": meta.request_id,
         "profile_id": meta.profile_id,
@@ -733,6 +804,8 @@ def build_v2_response_bytes(
         "text": text,
         "fragments": fragments,
     }
+    if meta.sample_format_explicit:
+        response_obj["sample_format"] = meta.sample_format
     encoded = json.dumps(response_obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(encoded) > MAX_V2_RESPONSE_BYTES:
         raise SpchProtocolError("serialized response exceeds maximum size")
@@ -1000,9 +1073,32 @@ class SpchV1Worker:
                 raise SpchProtocolError("worker stdin write failed") from write_error[0]
             return kind, header, body
 
-    def decode(self, pcm16le: bytes, samples_len: int, *, timeout_s: float) -> dict[str, Any]:
-        f32le = pcm16le_to_f32le(pcm16le)
-        f32_sha256 = hashlib.sha256(f32le).hexdigest()
+    def decode(
+        self,
+        audio_data: bytes,
+        samples_len: int,
+        *,
+        timeout_s: float,
+        sample_format: str = SAMPLE_FORMAT_PCM16_WAV,
+        verified_f32le_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        if sample_format == SAMPLE_FORMAT_PCM16_WAV:
+            f32le = pcm16le_to_f32le(audio_data)
+            f32_sha256 = hashlib.sha256(f32le).hexdigest()
+        elif sample_format == SAMPLE_FORMAT_PCM_F32LE:
+            if not is_strict_int(samples_len) or samples_len < 1 or len(audio_data) != samples_len * 4:
+                raise ValueError("invalid finite float32 audio payload")
+            f32le = audio_data
+            if verified_f32le_sha256 is not None:
+                if not isinstance(verified_f32le_sha256, str) or not HEX64_RE.match(verified_f32le_sha256):
+                    raise ValueError("invalid verified float32 audio digest")
+                f32_sha256 = verified_f32le_sha256
+            else:
+                if not _all_f32le_finite(audio_data):
+                    raise ValueError("invalid finite float32 audio payload")
+                f32_sha256 = hashlib.sha256(f32le).hexdigest()
+        else:
+            raise ValueError(f"unsupported sample_format: {sample_format}")
         req_id = self._next_request_id
         self._next_request_id += 1
         req_header = {
@@ -1317,10 +1413,17 @@ class SpeechV2Pool:
 
                 started = time.perf_counter()
                 try:
+                    verified_f32le_sha = (
+                        job.meta.audio_sha256
+                        if job.meta.sample_format == SAMPLE_FORMAT_PCM_F32LE and job.meta.audio_prevalidated
+                        else None
+                    )
                     payload = worker.decode(
                         job.pcm_data,
                         job.meta.samples_len,
                         timeout_s=remaining,
+                        sample_format=job.meta.sample_format,
+                        verified_f32le_sha256=verified_f32le_sha,
                     )
                     response_bytes = build_v2_response_bytes(job.meta, profile, payload)
                 except SpchTimeoutError:

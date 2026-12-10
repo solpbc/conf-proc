@@ -117,6 +117,74 @@
           "fragments": []
         }
       }
+    },
+    "telugu_decode_f32le_success": {
+      "f32le_generator": "pcm16le_to_f32le(struct.pack('<h', ((i * 97) % 2000) - 1000) for i in range(16000))",
+      "request_meta": {
+        "protocol_version": 2,
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "profile_id": "indic-600m-ext2-r1-te",
+        "sample_rate": 16000,
+        "samples_len": 16000,
+        "expected_precision": "token_onset",
+        "audio_sha256": "9efc5312ea5c006fe5b5351ca1a7caf9197eaade9ef4a20a0dff29fa3ff3b567",
+        "sample_format": "pcm_f32le"
+      },
+      "response": {
+        "status": 200,
+        "internal_shim_header_stripped_by_gateway": {
+          "X-Sol-Audio-Milliseconds": "1000"
+        },
+        "json": {
+          "protocol_version": 2,
+          "request_id": "0123456789abcdef0123456789abcdef",
+          "profile_id": "indic-600m-ext2-r1-te",
+          "sample_rate": 16000,
+          "samples_len": 16000,
+          "audio_sha256": "9efc5312ea5c006fe5b5351ca1a7caf9197eaade9ef4a20a0dff29fa3ff3b567",
+          "sample_format": "pcm_f32le",
+          "precision": "token_onset",
+          "text": "ఈ దృశ్యాలు",
+          "fragments": [
+            {
+              "join": " ఈ",
+              "start_sample": 0,
+              "end_sample": 0,
+              "confidence": null
+            },
+            {
+              "join": " ద",
+              "start_sample": 2560,
+              "end_sample": 2560,
+              "confidence": null
+            },
+            {
+              "join": "ృ",
+              "start_sample": 3840,
+              "end_sample": 3840,
+              "confidence": null
+            },
+            {
+              "join": "శ",
+              "start_sample": 6400,
+              "end_sample": 6400,
+              "confidence": null
+            },
+            {
+              "join": "్యా",
+              "start_sample": 8960,
+              "end_sample": 8960,
+              "confidence": null
+            },
+            {
+              "join": "లు",
+              "start_sample": 10240,
+              "end_sample": 10240,
+              "confidence": null
+            }
+          ]
+        }
+      }
     }
   }
 }
