@@ -141,6 +141,7 @@ test:
 	$(PYTHON) test/allowance-selftest.py
 	$(PYTHON) test/health-push-selftest.py
 	$(PYTHON) test/conf-proc-spp-appliance-selftest.py
+	$(PYTHON) appliance/test_boot_evidence.py
 
 	$(PYTHON) test/spp-health-selftest.py
 	$(PYTHON) test/asr-shim-selftest.py

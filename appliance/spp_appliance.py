@@ -913,7 +913,7 @@ def _inventory_files(tree: Path) -> set[str]:
 
 # Runtime files from this repository. The image also binds the source commit in
 # /etc/spp/build-id, so even a documentation-only commit changes the root hash.
-RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "channel_lease.py", "lockdown_check.py", "ratls_collector.py", "ratls_contract.py", "fleet_usage.py",
+RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "channel_lease.py", "lockdown_check.py", "boot_evidence.py", "ratls_collector.py", "ratls_contract.py", "fleet_usage.py",
                          "spp_health_push.py", "health-push-contract.json",
                          "ratls_gateway.py", "ratls_status_proofs.py", "status-proofs-contract.json",
                          "status-collateral/", "roots/amd/", "strict_wav.py", "usage_tally.py", "verifier.py")
@@ -1947,8 +1947,44 @@ def harden_service_identities(tree: Path) -> None:
         path = tree / "etc/systemd/system" / (unit + ".service")
         text = path.read_text().replace("[Service]\n", f"[Service]\nUser={user}\nGroup={user}\nNoNewPrivileges=yes\nCapabilityBoundingSet=\n", 1)
         if unit == "spp-gateway":
-            text = text.replace("[Unit]\n", "[Unit]\nRequires=spp-tpm-access.service\nAfter=spp-tpm-access.service\n", 1)
+            text = text.replace("[Unit]\n", "[Unit]\nRequires=spp-boot-evidence.service\nAfter=spp-boot-evidence.service\n", 1)
         path.write_text(text)
+    (tree / "etc/systemd/system/spp-boot-evidence.service").write_text("""[Unit]
+Description=Pre-service public boot evidence
+Requires=spp-tpm-access.service
+After=spp-tpm-access.service systemd-pcrphase.service
+Before=spp-gateway.service
+RefuseManualStart=yes
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=55
+TimeoutStopSec=5
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+StandardOutput=null
+StandardError=null
+ExecStart=/usr/bin/python3 -IB /opt/conf-proc/boot_evidence.py
+""")
+    (tree / "etc/systemd/system/spp-boot-control.service").write_text("""[Unit]
+Description=Boot diagnostic failure control
+Before=spp-gateway.service
+ConditionPathExists=/run/spp-boot-evidence/control
+[Service]
+Type=oneshot
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=5
+TimeoutStopSec=1
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -IB -c 'import os; raise SystemExit(73 if os.write(2, b"SPP-QUAL-FAIL-73") == 16 else 1)'
+""")
     # TPM authorization remains the TPM's own policy. Only the gateway needs
     # device access; neither content-handling service receives it.
     rules = tree / "etc/udev/rules.d"
