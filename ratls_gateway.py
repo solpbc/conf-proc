@@ -50,6 +50,7 @@ import logging
 import os
 import re
 import select
+
 import shlex
 import signal
 import socket
@@ -87,6 +88,7 @@ from ratls_contract import (
     CompositeEvidence,
     ExporterProof,
 )
+from channel_lease import GatewayLease
 from allowance import Allowance, Authorization, OccupancyExceeded, audio_units, parse_authorization
 from usage_tally import (
     ChatTally,
@@ -873,6 +875,7 @@ def _http_relay(
     timeout: int,
     authorizer: PortalEntitlementAuthorizer,
     channel_lifetime: float,
+    cache_key: str,
     channel_started: float,
     tally: ChatTally,
     allowance: Allowance,
@@ -942,7 +945,7 @@ def _http_relay(
             _send_entitlement_error(client, 503)
             return
         assert device_id is not None
-        head = _canonical_request_head(lines, device_id)
+        head = _canonical_request_head(lines, cache_key if path == b"/v1/chat/completions" else device_id)
         body_length = _request_body_length(headers)
         client_wants_close = b"close" in [
             value.lower() for value in headers.get(b"connection", [])
@@ -1157,6 +1160,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
         # timeout, so a stalled handshake or proof request is otherwise unbounded.
         channel_started = time.monotonic()
         hard_deadline = self.server.channel_lifetime + self.server.channel_force_close_grace
+        cache_lease = None
         deadline = _ConnectionDeadline(raw)
         admission_deadline = channel_started + min(self.server.admission_timeout, hard_deadline)
         deadline.arm(
@@ -1203,6 +1207,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
                 channel_started + hard_deadline - time.monotonic(),
                 "channel_force_closed",
             )
+            cache_lease = GatewayLease(connection, channel_started + hard_deadline)
             LOG.info("event=attested_channel_admitted")
             _http_relay(
                 connection,
@@ -1211,6 +1216,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
                 self.server.socket_timeout,
                 self.server.authorizer,
                 self.server.channel_lifetime,
+                cache_lease.key.hex(),
                 channel_started,
                 self.server.tally,
                 self.server.allowance,
@@ -1237,6 +1243,8 @@ class GatewayHandler(socketserver.BaseRequestHandler):
             # is the complete persistent-log surface.
             LOG.warning("event=attested_channel_rejected reason=%s", reason)
         finally:
+            if cache_lease is not None:
+                cache_lease.close()
             deadline.cancel()
             if connection is not None:
                 try:

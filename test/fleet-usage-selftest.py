@@ -8,7 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fleet_usage import BAND_EDGES, FleetUsage
+from fleet_usage import FleetUsage
 from allowance import parse_authorization
 from email.message import Message
 from usage_tally import ChatTally, UsageWalker
@@ -30,7 +30,7 @@ class FleetTests(unittest.TestCase):
     def day(self, counts):
         for band, count in enumerate(counts):
             for index in range(count):
-                total = (1, BAND_EDGES[0], BAND_EDGES[1])[band]
+                total = ((1, 1_499_999), (1_500_000, 5_999_999), (6_000_000, 6_000_001))[band][index % 2]
                 self.fleet.record(f"label-{band}-{index}", total, 0, 0)
 
     def test_partial_start_day_is_discarded(self):

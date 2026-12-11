@@ -280,6 +280,7 @@ Environment=PATH=/usr/local/cuda-13.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sb
 RuntimeDirectory=sglang
 Environment=HF_HUB_OFFLINE=1
 Environment=TRANSFORMERS_OFFLINE=1
+Environment=SGLANG_VLM_CACHE_SIZE_MB=0
 Environment=HOME=/run/sglang
 Environment=TMPDIR=/run/sglang
 Environment=XDG_CACHE_HOME=/run/sglang/.cache
@@ -707,7 +708,7 @@ def build_cmdline(
     cmdline_file = work / "cmdline.txt"
     cmdline = (
         "ro rdinit=/spp-diag-handoff root=/dev/mapper/spp-diag-root rootfstype=squashfs "
-        "ip=off " + ("systemd.gpt_auto=0 systemd.swap=0 " if stage in PROD_STAGES else "console=ttyS0 ")
+        "ip=off " + ("systemd.gpt_auto=0 systemd.swap=0 lockdown=integrity " if stage in PROD_STAGES else "console=ttyS0 ")
         + f"spp_diag.root_data=PARTUUID={root_partuuid} "
         f"spp_diag.root_hash=PARTUUID={verity_partuuid} "
         f"spp_diag.roothash={root_hash}"
@@ -912,7 +913,7 @@ def _inventory_files(tree: Path) -> set[str]:
 
 # Runtime files from this repository. The image also binds the source commit in
 # /etc/spp/build-id, so even a documentation-only commit changes the root hash.
-RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "ratls_collector.py", "ratls_contract.py", "fleet_usage.py",
+RUNTIME_SOURCE: Final = ("LICENSE", "allowance.py", "asr_shim.py", "channel_lease.py", "lockdown_check.py", "ratls_collector.py", "ratls_contract.py", "fleet_usage.py",
                          "spp_health_push.py", "health-push-contract.json",
                          "ratls_gateway.py", "ratls_status_proofs.py", "status-proofs-contract.json",
                          "status-collateral/", "roots/amd/", "strict_wav.py", "usage_tally.py", "verifier.py")
@@ -1660,6 +1661,8 @@ def bake_gpu(
     tree: Path,
     paths: dict[str, Path],
     kernel_release: str = KERNEL_RELEASE,
+    *,
+    check_lockdown: bool = False,
 ) -> list[dict[str, object]]:
     origins: list[dict[str, object]] = []
 
@@ -1714,7 +1717,17 @@ def bake_gpu(
     _sh(f"cp -a {gpu_bringup} {gpu_sh_dst}")
     gpu_sh_dst.chmod(0o755)
 
-    (tree / "etc/systemd/system/spp-gpu-bringup.service").write_text(UNIT_GPU_BRINGUP)
+    unit = UNIT_GPU_BRINGUP
+    if check_lockdown:
+        (tree / "etc/systemd/system/spp-lockdown-check.service").write_text(
+            "[Unit]\nDescription=Verify kernel integrity lockdown\n"
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+            "ExecStart=/usr/bin/python3 -I /opt/conf-proc/lockdown_check.py\n"
+        )
+        unit = _replace_once(unit, "[Unit]\n",
+                             "[Unit]\nRequires=spp-lockdown-check.service\nAfter=spp-lockdown-check.service\n",
+                             label="GPU startup integrity check")
+    (tree / "etc/systemd/system/spp-gpu-bringup.service").write_text(unit)
     wants = tree / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
     symlink = wants / "spp-gpu-bringup.service"
@@ -1761,7 +1774,7 @@ def install_h100_stack(
 
     if not overwrite_report:
         # prod: the CUDA probe and NVML attest script only ever fed the serial report.
-        return origins + bake_gpu(work, tree, paths)
+        return origins + bake_gpu(work, tree, paths, check_lockdown=True)
 
     cuda_probe = paths["CUDA_PROBE"]
     h100_nvml = paths["H100_NVML"]

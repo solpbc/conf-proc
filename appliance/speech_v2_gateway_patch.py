@@ -26,7 +26,7 @@ GATEWAY_STAGED_REL: Final = f"opt/conf-proc/{GATEWAY_STAGED_NAME}"
 # Any baseline change to ratls_gateway.py intentionally fails opt-in staging
 # until this delta is reviewed and rebased against the updated relay.
 GATEWAY_INPUT_SHA256: Final = (
-    "8c1d3bbbf544a7488f8e39c77f9087d1e36f3af7ec690c13442719f0dfa201b6"
+    "368360b9c8f48b47e17527e0cd100d113589a93c4d3317a5a07cb778e5ed8ab3"
 )
 
 GATEWAY_PATCH_BEFORE: Final = (

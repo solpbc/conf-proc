@@ -11,7 +11,7 @@ import threading
 import time
 from typing import Callable
 
-BAND_EDGES = (2_000_000, 6_000_000)
+BAND_EDGES = (1_500_000, 6_000_000)
 DAY_SECONDS = 86400
 
 

@@ -32,17 +32,20 @@ phases verify. before the first post-attestation request reaches a serving
 upstream, the gateway validates its portal-issued bearer against the live SPP
 binding and entitlement state. invalid/inactive credentials fail 401;
 authorizer failure fails 503; neither path opens an upstream connection. the
-raw bearer is stripped before forwarding, and the gateway replaces any
-client-asserted `x-sol-device` value with a process-randomized label derived from
-the portal-authorized journal binding (not stable across restart of the gateway process). inference
+raw bearer is stripped before forwarding, and the gateway replaces the client’s `x-sol-device` header. for chat
+requests it derives the value from the admitted TLS connection. for audio
+requests it uses a process-local label for the authorized journal. inference
 and audio upstreams bind only to loopback. the engine does not log request or
 response content, write owner content to durable storage, or send content to a
 third-party telemetry service. the audio path accepts only canonical PCM16
 WAV, 16 kHz, mono input and rejects rather than transcodes every other format.
 
-the serving stack uses that journal label to partition its prefix cache. a
-caller cannot choose the label or a shared cache namespace. the partition is
-enforced by software, not by separate hardware for each journal.
+chat requests on the same connection can reuse a cached prompt prefix.
+a new connection starts cold, including a second connection from the same
+journal. when a connection ends, the scheduler releases its cached state
+after outstanding work drains. the image embedding cache has a zero-byte
+budget. the gateway counts usage per journal, across connections, and applies any
+allowance to that journal.
 
 a separate unprivileged reporter pushes health over HTTPS without adding a
 listener or waiting for admission. its schema permits fixed system, model,

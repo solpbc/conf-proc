@@ -61,6 +61,8 @@ BASELINE_RUNTIME_SOURCE = (
     "LICENSE",
     "allowance.py",
     "asr_shim.py",
+    "channel_lease.py",
+    "lockdown_check.py",
     "ratls_collector.py",
     "ratls_contract.py",
     "fleet_usage.py",

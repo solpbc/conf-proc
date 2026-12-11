@@ -783,6 +783,7 @@ class RoutedRelayTest(unittest.TestCase):
     def test_per_request_path_routing_on_one_channel(self) -> None:
         connection, raw = admitted_connection(self.gateway.port, bytes(range(32)))
         try:
+            expected_chat_key = connection.export_keying_material(b"EXPORTER-solstone-spp-cache-v1", 32, None).hex()
             audio_body = b"FAKE-CANONICAL-WAV-BYTES"
             connection.sendall(
                 b"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: spp-engine\r\n"
@@ -825,7 +826,8 @@ class RoutedRelayTest(unittest.TestCase):
         self.assertIsNotNone(chat_device_match)
         chat_device = chat_device_match.group(1).decode("ascii")
 
-        self.assertEqual(audio_device, chat_device)
+        self.assertNotEqual(audio_device, chat_device)
+        self.assertEqual(chat_device, expected_chat_key)
         self.assertTrue(bool(DEVICE_LABEL_RE.match(audio_device)))
         self.assertNotEqual(audio_device, "client-spoof")
         self.assertNotEqual(audio_device, TEST_ENTITLEMENT)

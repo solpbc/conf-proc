@@ -232,6 +232,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -242,7 +243,7 @@ class UsageTallyTest(unittest.TestCase):
 
             self.assertEqual(len(server_json.received_requests), 1)
             up_head, up_body = server_json.received_requests[0]
-            self.assertIn(f"x-sol-device: {label1}".encode("ascii"), up_head)
+            self.assertIn(b"x-sol-device: " + b"e" * 64, up_head)
             self.assertNotIn(b"client-spoof", up_head)
             self.assertNotIn(b"authorization:", up_head.lower())
 
@@ -291,6 +292,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -337,6 +339,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -393,6 +396,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -452,6 +456,7 @@ class UsageTallyTest(unittest.TestCase):
                         10,
                         authorizer,
                         60.0,
+                        "e" * 64,
                         time.monotonic(),
                         tally,
                         Allowance(),
@@ -495,6 +500,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -549,6 +555,7 @@ class UsageTallyTest(unittest.TestCase):
                         10,
                         authorizer,
                         60.0,
+                        "e" * 64,
                         time.monotonic(),
                         tally,
                         Allowance(),
@@ -592,6 +599,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -636,6 +644,7 @@ class UsageTallyTest(unittest.TestCase):
                     10,
                     authorizer,
                     60.0,
+                    "e" * 64,
                     time.monotonic(),
                     tally,
                     Allowance(),
@@ -816,6 +825,7 @@ class UsageTallyTest(unittest.TestCase):
                         10,
                         authorizer,
                         60.0,
+                        "e" * 64,
                         time.monotonic(),
                         tally,
                         Allowance(),

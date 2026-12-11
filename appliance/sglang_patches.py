@@ -42,6 +42,25 @@ PATCHES = (
       '    """Normalize various image inputs into raw bytes."""\n    _inline_media_only(image_file)\n    if isinstance(image_file, bytes):\n',
       '    if isinstance(video_file, bytes):\n        return video_file\n    elif isinstance(video_file, str):\n'
       '        _inline_media_only(video_file)\n        if video_file.startswith(("http://", "https://")):\n')),
+    ("../../mem_cache/registry.py", "6612025c4e1fd65e7e3a67415a62b89a58cbc9965d023ee8613dca389b44ec96",
+     "        from sglang.srt.mem_cache.mamba_radix_cache import MambaRadixCache\n\n"
+     "        return MambaRadixCache(params)",
+     "        from sglang.srt.mem_cache.scoped_cache import ScopedMambaCache\n"
+     "        from sglang.srt.mem_cache.channel_lease import SchedulerLeases\n"
+     "        import pwd\n"
+     "        cache = ScopedMambaCache(params)\n"
+     "        cache.configure(SchedulerLeases(pwd.getpwnam('spp-gateway').pw_uid))\n"
+     "        return cache"),
+    ("../../managers/scheduler.py", "261e6b24a1c09c56895b050d08d3bdece19270bc72639a8157af17c3c3563ca4",
+     ("        self.session_controller.maybe_reap(now)",
+      "        # Route: normal request / session request / session-not-found"),
+     ("        self.tree_cache.poll_channels()\n"
+      "        self.session_controller.maybe_reap(now)",
+      "        key = recv_req.extra_key\n"
+      "        if key and key != 'spp:' + '0' * 64 and not self.tree_cache.leases.attach(key):\n"
+      "            self.ipc_channels.send_to_tokenizer.send_output(AbortReq(rid=recv_req.rid), recv_req)\n"
+      "            return\n"
+      "        # Route: normal request / session request / session-not-found")),
 )
 
 
@@ -69,4 +88,14 @@ def apply(root: Path) -> list[dict[str, str]]:
         path.chmod(mode)
         records.append({"path": str(path.resolve().relative_to(root.resolve())), "input_sha256": digest,
                         "output_sha256": hashlib.sha256(patched).hexdigest()})
+    cache_dir = root / OPENAI_PATH / "../../mem_cache"
+    source = Path(__file__).resolve().parent
+    for module in (source / "scoped_cache.py", source.parent / "channel_lease.py"):
+        destination = cache_dir / module.name
+        data = module.read_bytes()
+        with destination.open("xb") as out:
+            out.write(data)
+        destination.chmod(0o644)
+        records.append({"path": destination.resolve().relative_to(root.resolve()).as_posix(),
+                        "output_sha256": hashlib.sha256(data).hexdigest()})
     return records
