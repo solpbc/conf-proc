@@ -1183,7 +1183,18 @@ class Python310AndHygieneTest(unittest.TestCase):
 
 class DefaultProdParityAndFour404SurfacesTest(unittest.TestCase):
     def test_literal_baseline_default_staging_parity(self) -> None:
-        self.assertEqual(spp_appliance.RUNTIME_SOURCE, BASELINE_RUNTIME_SOURCE)
+        self.assertEqual(spp_appliance.RUNTIME_SOURCE,
+                         BASELINE_RUNTIME_SOURCE[:5] + ("boot_evidence.py",) + BASELINE_RUNTIME_SOURCE[5:])
+        with tempfile.TemporaryDirectory() as tmp:
+            base, staged = Path(tmp) / "base", Path(tmp) / "staged"
+            spp_appliance.copy_tracked_source(ROOT, base, BASELINE_RUNTIME_SOURCE)
+            spp_appliance.copy_tracked_source(ROOT, staged)
+            def inventory(directory):
+                return {p.relative_to(directory): (p.stat().st_mode, p.read_bytes())
+                        for p in directory.rglob("*") if p.is_file()}
+            expected = inventory(base)
+            expected[Path("boot_evidence.py")] = (0o100644, (ROOT / "boot_evidence.py").read_bytes())
+            self.assertEqual(inventory(staged), expected)
         self.assertEqual(spp_appliance.SPEECH_V2_RUNTIME_SOURCE, ("speech_v2_wire.py", "asr_shim_v2.py"))
 
         gw_prod = spp_appliance.unit_gateway("prod")

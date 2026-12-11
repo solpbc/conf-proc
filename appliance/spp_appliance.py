@@ -1931,8 +1931,10 @@ def harden_service_identities(tree: Path) -> None:
         ("passwd", ["spp-gateway:x:61100:61100::/run/gw:/usr/sbin/nologin",
                     "spp-sglang:x:61101:61101::/run/sglang:/usr/sbin/nologin",
                     "spp-asr:x:61102:61102::/run/asr:/usr/sbin/nologin",
-                    "spp-health:x:61103:61103::/run/spp-health:/usr/sbin/nologin"]),
-        ("group", ["spp-gateway:x:61100:", "spp-sglang:x:61101:", "spp-asr:x:61102:", "spp-health:x:61103:"]),
+                    "spp-health:x:61103:61103::/run/spp-health:/usr/sbin/nologin",
+                    "spp-control:x:61104:61104::/nonexistent:/usr/sbin/nologin"]),
+        ("group", ["spp-gateway:x:61100:", "spp-sglang:x:61101:", "spp-asr:x:61102:", "spp-health:x:61103:",
+                   "spp-control:x:61104:"]),
     ):
         path = tree / "etc" / name
         old = path.read_text()
@@ -1975,7 +1977,8 @@ Before=spp-gateway.service
 ConditionPathExists=/run/spp-boot-evidence/control
 [Service]
 Type=oneshot
-DynamicUser=yes
+User=spp-control
+Group=spp-control
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
