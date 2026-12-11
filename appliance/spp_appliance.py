@@ -985,9 +985,9 @@ class VerifiedSpeechV2Manifest:
     worker_version: str
     worker_binary: tuple[str, Path, int, str]
     ort_library: tuple[str, Path, int, str]
-    verified_notices: tuple[tuple[str, Path], ...]
+    verified_notices: tuple[tuple[str, Path, int, str], ...]
     verified_profiles: tuple[
-        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]],
+        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path, int, str], list[dict[str, object]]],
         ...,
     ]
     max_window_ms: int
@@ -1072,20 +1072,21 @@ def load_and_verify_speech_v2_manifest(
     notices = worker.get("notices")
     if not isinstance(notices, list) or not notices:
         raise SystemExit("speech-v2 worker.notices must be a non-empty list")
-    verified_notices: list[tuple[str, Path]] = []
+    verified_notices: list[tuple[str, Path, int, str]] = []
     for idx, notice_entry in enumerate(notices):
-        n_name, n_src, _n_size, _n_sha = _verify_file_entry(notice_entry, f"worker.notices[{idx}]")
+        entry = _verify_file_entry(notice_entry, f"worker.notices[{idx}]")
+        n_name = entry[0]
         if n_name.lower() in seen_worker_names:
             raise SystemExit(f"speech-v2 worker filename collision: {n_name!r}")
         seen_worker_names.add(n_name.lower())
-        verified_notices.append((n_name, n_src))
+        verified_notices.append(entry)
 
     profiles_raw = doc.get("profiles")
     if not isinstance(profiles_raw, dict) or not profiles_raw:
         raise SystemExit("speech-v2 manifest profiles must be a non-empty object")
 
     verified_profiles: list[
-        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path], list[dict[str, object]]]
+        tuple[str, dict[str, object], list[tuple[str, Path]], tuple[str, Path, int, str], list[dict[str, object]]]
     ] = []
     max_window_ms = 0
     for profile_id, p_entry in sorted(profiles_raw.items()):
@@ -1161,10 +1162,10 @@ def load_and_verify_speech_v2_manifest(
                 }
             )
 
-        notice_name, notice_src, _notice_size, _notice_sha = _verify_file_entry(
+        notice = _verify_file_entry(
             p_entry.get("notice"), f"profiles.{profile_id}.notice"
         )
-        if notice_name.lower() in seen_names:
+        if notice[0].lower() in seen_names:
             raise SystemExit(f"speech-v2 profile {profile_id!r} notice filename collision")
 
         profile_window_ms = speech_v2_wire.duration_ms_ceil(max_window_samples, sample_rate)
@@ -1185,7 +1186,7 @@ def load_and_verify_speech_v2_manifest(
         if expected_subsampling_factor is not None:
             runtime_prof["expected_subsampling_factor"] = expected_subsampling_factor
         verified_profiles.append(
-            (profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members)
+            (profile_id, runtime_prof, member_copies, notice, runtime_members)
         )
 
     return VerifiedSpeechV2Manifest(
@@ -1203,6 +1204,15 @@ def load_and_verify_speech_v2_manifest(
         verified_profiles=tuple(verified_profiles),
         max_window_ms=max_window_ms,
     )
+
+
+def _stage_speech_notice(directory: Path, notice: tuple[str, Path, int, str]) -> None:
+    name, source, size, sha256 = notice
+    destination = directory / name
+    shutil.copyfile(source, destination)
+    if destination.stat().st_size != size or spp_disk.sha256_file(destination) != sha256:
+        raise SystemExit(f"staged speech-v2 notice differs from manifest: {name}")
+    destination.chmod(0o444)
 
 
 def stage_verified_speech_v2(
@@ -1276,9 +1286,8 @@ def stage_verified_speech_v2(
     (worker_dir / w_name).chmod(0o555)
     shutil.copyfile(o_src, worker_dir / o_name)
     (worker_dir / o_name).chmod(0o444)
-    for n_name, n_src in verified.verified_notices:
-        shutil.copyfile(n_src, worker_dir / n_name)
-        (worker_dir / n_name).chmod(0o444)
+    for notice in verified.verified_notices:
+        _stage_speech_notice(worker_dir, notice)
     origins.append(
         {
             "kind": "tree",
@@ -1295,7 +1304,7 @@ def stage_verified_speech_v2(
     models_root = tree / "opt/spp/models/speech-v2"
     models_root.mkdir(parents=True, exist_ok=True)
     models_root.chmod(0o755)
-    for profile_id, runtime_prof, member_copies, (notice_name, notice_src), runtime_members in verified.verified_profiles:
+    for profile_id, runtime_prof, member_copies, notice, runtime_members in verified.verified_profiles:
         prof_dir = models_root / profile_id
         prof_dir.mkdir(parents=True, exist_ok=True)
         prof_dir.chmod(0o755)
@@ -1303,8 +1312,7 @@ def stage_verified_speech_v2(
         for m_name, m_src in member_copies:
             shutil.copyfile(m_src, prof_dir / m_name)
             (prof_dir / m_name).chmod(0o444)
-        shutil.copyfile(notice_src, prof_dir / notice_name)
-        (prof_dir / notice_name).chmod(0o444)
+        _stage_speech_notice(prof_dir, notice)
         prof_digest = spp_disk.sha256_bytes(
             json.dumps(runtime_members, sort_keys=True, separators=(",", ":")).encode("utf-8")
         )

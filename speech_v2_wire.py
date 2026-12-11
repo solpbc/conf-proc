@@ -605,7 +605,7 @@ def validate_v2_request(
         raise V2RequestReject(400, "invalid_meta", "meta part exceeds maximum size")
     try:
         meta_obj = loads_strict_json(meta_bytes)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise V2RequestReject(400, "invalid_meta", "meta part is not valid JSON")
 
     if not isinstance(meta_obj, dict):
@@ -1376,6 +1376,63 @@ class SpeechV2Pool:
             return worker
         return None
 
+    def _process_job(
+        self, job: _V2Job, worker: SpchV1Worker, profile: V2ProfileSpec, slot: int,
+    ) -> SpchV1Worker | None:
+        profile_id = profile.profile_id
+        if job.cancelled is not None:
+            try:
+                is_cancelled = bool(job.cancelled())
+            except Exception:
+                is_cancelled = False
+            if is_cancelled:
+                with self._lock:
+                    self._stats["cancelled_queued"] += 1
+                job.error = V2PoolError(499, "cancelled", "client disconnected")
+                return worker
+        remaining = job.deadline - time.monotonic()
+        if remaining <= 0:
+            job.error = V2PoolError(504, "request_timeout", "speech v2 decode timed out")
+            return worker
+
+        started = time.perf_counter()
+        try:
+            verified_f32le_sha = (
+                job.meta.audio_sha256
+                if job.meta.sample_format == SAMPLE_FORMAT_PCM_F32LE and job.meta.audio_prevalidated
+                else None
+            )
+            payload = worker.decode(
+                job.pcm_data,
+                job.meta.samples_len,
+                timeout_s=remaining,
+                sample_format=job.meta.sample_format,
+                verified_f32le_sha256=verified_f32le_sha,
+            )
+            response_bytes = build_v2_response_bytes(job.meta, profile, payload)
+        except SpchTimeoutError:
+            worker.kill_and_reap()
+            with self._lock:
+                self._workers[profile_id][slot] = None
+                self._ready_slots[profile_id] = max(0, self._ready_slots[profile_id] - 1)
+                self._stats["timed_out"] += 1
+            job.error = V2PoolError(504, "request_timeout", "speech v2 decode timed out")
+            return None
+        except Exception:
+            worker.kill_and_reap()
+            with self._lock:
+                self._workers[profile_id][slot] = None
+                self._ready_slots[profile_id] = max(0, self._ready_slots[profile_id] - 1)
+                self._stats["failed"] += 1
+            job.error = V2PoolError(500, "inference_failed", "speech v2 decode failed")
+            return None
+
+        job.decode_elapsed_s = time.perf_counter() - started
+        job.response_bytes = response_bytes
+        with self._lock:
+            self._stats["completed"] += 1
+        return worker
+
     def _worker_loop(self, profile_id: str, slot: int) -> None:
         profile = self.profiles[profile_id]
         target_queue = self._queues[profile_id]
@@ -1394,64 +1451,12 @@ class SpeechV2Pool:
                     continue
                 if job is None:
                     break
-                if job.cancelled is not None:
-                    try:
-                        is_cancelled = bool(job.cancelled())
-                    except Exception:
-                        is_cancelled = False
-                    if is_cancelled:
-                        with self._lock:
-                            self._stats["cancelled_queued"] += 1
-                        job.error = V2PoolError(499, "cancelled", "client disconnected")
-                        job.event.set()
-                        continue
-                remaining = job.deadline - time.monotonic()
-                if remaining <= 0:
-                    job.error = V2PoolError(504, "request_timeout", "speech v2 decode timed out")
-                    job.event.set()
-                    continue
-
-                started = time.perf_counter()
                 try:
-                    verified_f32le_sha = (
-                        job.meta.audio_sha256
-                        if job.meta.sample_format == SAMPLE_FORMAT_PCM_F32LE and job.meta.audio_prevalidated
-                        else None
-                    )
-                    payload = worker.decode(
-                        job.pcm_data,
-                        job.meta.samples_len,
-                        timeout_s=remaining,
-                        sample_format=job.meta.sample_format,
-                        verified_f32le_sha256=verified_f32le_sha,
-                    )
-                    response_bytes = build_v2_response_bytes(job.meta, profile, payload)
-                except SpchTimeoutError:
-                    worker.kill_and_reap()
-                    with self._lock:
-                        self._workers[profile_id][slot] = None
-                        self._ready_slots[profile_id] = max(0, self._ready_slots[profile_id] - 1)
-                        self._stats["timed_out"] += 1
-                    worker = None
-                    job.error = V2PoolError(504, "request_timeout", "speech v2 decode timed out")
+                    worker = self._process_job(job, worker, profile, slot)
+                finally:
                     job.event.set()
-                    continue
-                except Exception:
-                    worker.kill_and_reap()
-                    with self._lock:
-                        self._workers[profile_id][slot] = None
-                        self._ready_slots[profile_id] = max(0, self._ready_slots[profile_id] - 1)
-                        self._stats["failed"] += 1
-                    worker = None
-                    job.error = V2PoolError(500, "inference_failed", "speech v2 decode failed")
-                    job.event.set()
-                    continue
-
-                job.decode_elapsed_s = time.perf_counter() - started
-                job.response_bytes = response_bytes
-                with self._lock:
-                    self._stats["completed"] += 1
-                job.event.set()
+                    # Release the last request before waiting on the idle queue.
+                    del job
         finally:
             if worker is not None:
                 worker.close()

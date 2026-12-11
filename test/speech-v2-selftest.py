@@ -9,6 +9,7 @@ hardware required)."""
 from __future__ import annotations
 
 import ast
+import gc
 import hashlib
 import hmac
 import http.client
@@ -18,6 +19,7 @@ import io
 import json
 import logging
 import os
+import queue
 from pathlib import Path
 import shlex
 import shutil
@@ -30,6 +32,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1371,6 +1374,80 @@ class DefaultProdParityAndFour404SurfacesTest(unittest.TestCase):
                 disabled_shim_t.join(timeout=5.0)
 
 
+class WorkerContentLifetimeTest(unittest.TestCase):
+    def test_worker_releases_request_before_next_queue_wait(self) -> None:
+        class TrackedBytes(bytearray):
+            pass
+
+        class Payload(dict):
+            pass
+
+        env = FakeV2Environment()
+        self.addCleanup(env.cleanup)
+        config = speech_v2_wire.load_v2_profiles_config(env.config_path)
+        profile = next(iter(config.profiles.values()))
+        for outcome in ("success", "response_error", "timeout", "cancel", "expired"):
+            with self.subTest(outcome=outcome):
+                refs = {}
+                def track(name, value):
+                    refs[name] = weakref.ref(value)
+                    return value
+
+                class Worker:
+                    def decode(self, *_args, **_kwargs):
+                        if outcome == "timeout":
+                            raise speech_v2_wire.SpchTimeoutError()
+                        return track("parsed_payload", Payload())
+
+                    def kill_and_reap(self):
+                        pass
+
+                    def close(self):
+                        pass
+
+                def build_response(*_args):
+                    if outcome == "response_error":
+                        raise ValueError("simulated response error")
+                    return track("response", TrackedBytes(b"synthetic response"))
+
+                idle = threading.Event()
+                class ObservedQueue(queue.Queue):
+                    def get(self, *args, **kwargs):
+                        if done.is_set():
+                            idle.set()
+                        return super().get(*args, **kwargs)
+
+                pool = speech_v2_wire.SpeechV2Pool(config)
+                worker = Worker()
+                pool._workers[profile.profile_id][0] = worker
+                jobs = ObservedQueue()
+                pool._queues[profile.profile_id] = jobs
+                meta = track("metadata", speech_v2_wire.V2RequestMeta(**make_meta(bytes(8))))
+                job = track("job", speech_v2_wire._V2Job(
+                    meta, profile, track("audio", TrackedBytes(8)),
+                    time.monotonic() + (-1 if outcome == "expired" else 10),
+                    track("callback", lambda: outcome == "cancel"),
+                ))
+                done = job.event
+                jobs.put(job)
+                thread = threading.Thread(target=pool._worker_loop, args=(profile.profile_id, 0))
+                with mock.patch.object(speech_v2_wire, "build_v2_response_bytes", new=build_response), \
+                        mock.patch.object(pool, "_respawn_slot", new=lambda *_: worker):
+                    thread.start()
+                    try:
+                        self.assertTrue(idle.wait(4))
+                        status = job.error.status if job.error else 200
+                        self.assertEqual(status, {"success":200, "response_error":500, "timeout":504,
+                                                  "cancel":499, "expired":504}[outcome])
+                        del job, meta
+                        gc.collect()
+                        self.assertEqual([name for name, ref in refs.items() if ref() is not None], [])
+                    finally:
+                        jobs.put(None)
+                        thread.join(4)
+                    self.assertFalse(thread.is_alive())
+
+
 class SpeechV2EndToEndTest(unittest.TestCase):
     """End-to-end worker/wire/metrics tests executing the actual staged asr_shim_v2.py."""
 
@@ -1797,6 +1874,14 @@ class RealRelayAndAllowanceTest(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertNotIn("x-sol-audio-milliseconds", hdrs)
                 expected_units = allowance_mod.audio_units(1001, auth.policy)
+                self.assertEqual(allowance_used(gw), expected_units)
+
+                # A metadata parser limit is a client rejection. No ledger debit.
+                with mock.patch.object(self._staged_shim_v2.speech_v2_wire, "loads_strict_json",
+                                       side_effect=RecursionError("simulated parser limit")):
+                    st, _, data = send_tls_post(conn, "/v2/audio/transcriptions", body_frac)
+                self.assertEqual(st, 400)
+                self.assertEqual(json.loads(data)["reason"], "invalid_meta")
                 self.assertEqual(allowance_used(gw), expected_units)
 
                 # 2. Oversize > 2 MiB rejected 413 at gateway without charging allowance or touching shim
@@ -2337,6 +2422,20 @@ class OptInApplianceRecipeTest(unittest.TestCase):
             meta_missing_gw_obj = {"speech_v2_manifest_sha256": meta["speech_v2_manifest_sha256"]}
             with self.assertRaisesRegex(ValueError, "speech_v2_gateway_patch"):
                 spp_appliance.compute_build_id(rev, "prod", meta_missing_gw_obj)
+
+    def test_staging_verifies_worker_and_profile_notice_destinations(self) -> None:
+        original_copy = shutil.copyfile
+        for target in ("LICENSE", "NOTICE.txt"):
+            with self.subTest(notice=target), tempfile.TemporaryDirectory() as scratch:
+                def copy_with_changed_notice(src, dst, *args, **kwargs):
+                    copied = original_copy(src, dst, *args, **kwargs)
+                    if Path(dst).name == target and "/tree/opt/spp/" in str(dst):
+                        content = Path(dst).read_bytes()
+                        Path(dst).write_bytes(bytes([content[0] ^ 1]) + content[1:])
+                    return copied
+                with mock.patch.object(shutil, "copyfile", new=copy_with_changed_notice):
+                    with self.assertRaisesRegex(SystemExit, "staged speech-v2 notice differs"):
+                        stage_opt_in_tree(Path(scratch))
 
     def test_single_fault_negative_controls_fail_closed_with_zero_v2_files_staged(self) -> None:
         # Non-prod stage must reject --speech-v2-manifest loudly
