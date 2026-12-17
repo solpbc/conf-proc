@@ -1,3 +1,13 @@
+# confidential processing, image #7
+
+image #6 still handles your requests. we tested image #7 and published the build evidence so you can check it before it goes into service.
+
+on image #6, the engine can reuse parts of a prompt for the same journal across connections. image #7 limits that reuse to one connection. it also turns off the separate cache for image embeddings and checks that the kernel enforces integrity lockdown before GPU work starts.
+
+we tested transcription in hindi, telugu, thai and simplified chinese. this release leaves those languages off for confidential processing.
+
+the [report](https://transparency.solstone.app/software/spp/8bd8173/REPORT.md) explains what the appliance can write to a dedicated test disk before it accepts requests, how we checked the build and what those checks leave open.
+
 # confidential processing: image #6
 
 this is a security fix. image #6 fixes two flaws. image #5, which is still

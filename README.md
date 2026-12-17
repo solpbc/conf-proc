@@ -37,8 +37,9 @@ requests it derives the value from the admitted TLS connection. for audio
 requests it uses a process-local label for the authorized journal. inference
 and audio upstreams bind only to loopback. the engine does not log request or
 response content, write owner content to durable storage, or send content to a
-third-party telemetry service. the audio path accepts only canonical PCM16
-WAV, 16 kHz, mono input and rejects rather than transcodes every other format.
+third-party telemetry service. the v1 audio path accepts only canonical PCM16
+WAV at 16 kHz in mono. v2 also accepts mono audio as finite, little-endian
+32-bit floating-point samples (`pcm_f32le`). both paths require a sample rate of 16 kHz.
 
 chat requests on the same connection can reuse a cached prompt prefix.
 a new connection starts cold, including a second connection from the same
@@ -97,6 +98,9 @@ deployment recipe.
 `1a`, `1b` and `2h` are the earlier qualification images, kept for reference and not reproducible
 (inputs they baked are no longer published).
 
+for image #7, follow the [release build guide](https://transparency.solstone.app/software/spp/8bd8173/BUILD.md).
+it includes the required speech manifest step.
+
 1. **acquire.** follow the [input acquisition and build instructions](appliance/BUILD.md).
    the scripts fetch the serving stack, models, kernel, driver and build inputs by pinned identities.
 2. **verify.** the build refuses unless every input matches `--manifest` exactly: each file by
@@ -130,7 +134,7 @@ or destroy that standing infrastructure.
 
 ## history
 
-[confidential processing: image #6 and earlier](RELEASE-NOTES.md)
+[confidential processing: image #7 and earlier](RELEASE-NOTES.md)
 
 the engine graduated from [`solpbc/devops-lab`](https://github.com/solpbc/devops-lab)
 on 2026-07-21. this repository preserves that Git ancestry, so historical
